@@ -40,6 +40,10 @@ _Avoid_: Row ID, Primary key, Index
 행과 컬럼의 교차점이 가지는 타입 보존 데이터 값으로, 빈 값·수치·문자·긴 문자 지연 참조·이진 데이터 참조를 포함한다.
 _Avoid_: Raw value, Field, String value
 
+**Cell Reference**:
+지연 로딩 대상인 긴 텍스트나 이진 **Cell Value**를 나중에 안전하게 다시 읽어오기 위한 불투명 읽기 전용 참조로, 행 수정·삭제 권한의 기준인 **Row Key**와 구분된다.
+_Avoid_: Cache ID, Row pointer, Blob token
+
 ### Safety & Recovery
 
 **Risk Class**:

@@ -16,6 +16,8 @@
 | **4** | **`ProtocolRouter` & 직렬화 경계** | Vitest | 비신뢰 JSON 입력 검증(`INVALID_REQUEST`), 모든 요청의 응답 보장(타임아웃/취소 포함), 500행·4KB TEXT·BLOB `ref` 상한 강제, `SessionEditor` 게이트 | Webview iframe 실제 `postMessage` 직렬화 |
 | **5** | **Webview Preact (`jsdom`) + 레이아웃/인스펙터 순수 Seam (`5a~5c`) + 최소 E2E** | Vitest+`jsdom` / `@vscode/test-electron` / `@vscode/test-web` | 그리드 상태 전이(정렬·필터·편집·키보드·ARIA), `GridLayoutModel` 가변 열·행, `CellInspector` 멀티라인 편집·초안 보호([11-grid-ux-and-cell-editor.md](./11-grid-ux-and-cell-editor.md)), 데스크톱/웹 확장 활성화 스모크 | 세밀한 픽셀 레이아웃(수동 QA로 확인) |
 
+> **v1.2 `Cell Reference` 신뢰성 테스트 계획(Seam 1·2·4 확장)**: `VIEW`·가상 테이블(`FTS5`/`RTREE`)·`WITHOUT ROWID` BLOB/장문 PK·`rowid` 가려진 테이블·대용량 SQL 쿼리(`>4 MB`) 5개 수직 슬라이스는 [12-lazy-cell-handle-reliability.md §4](./12-lazy-cell-handle-reliability.md#4-tdd-공개-seam-및-수직-슬라이스-계획-tdd)를 따른다.
+
 ## 2. 결정론적 픽스처 (`test/fixtures/`)
 
 바이너리 `.db` 파일을 Git에 커밋하지 않고, `test/fixtures/build.ts` 스크립트로 재현 가능하게 생성한다.

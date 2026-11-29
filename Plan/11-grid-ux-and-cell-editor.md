@@ -81,6 +81,8 @@
 - **매직 헤더 시그니처 판별 & 이미지 미리보기**: 그리드 `previewHex`(앞 32바이트)로 `PNG`/`JPEG`/`GIF`/`WebP`/`BMP`/`ICO`(미리보기 가능 이미지) 및 `PDF`/`GZIP`/`ZIP`/`SQLite`/`Binary` 배지를 판별한다. 이미지가 **`<= 5 MB`** 이면 `이미지` 탭으로 자동 미리보기(원본 해상도 `W × H px` 표시)하고, **`> 5 MB`** 면 `[이미지 미리보기 불러오기]` 수동 로드 버튼을 제공한다.
 - **`Hex` / `UTF-8` 페이지네이션 & 온디맨드 다운로드**: 현재 4KB 청크(`0x00000000 – 0x00000FFF`)와 `[⏮ 처음]` `[◀ 이전 4KB]` `[다음 4KB ▶]` 탐색만 렌더링하며, 전체 바이트 다운로드(0바이트 `BLOB` 포함)는 `BLOB 다운로드` 클릭 시점에만 온디맨드로 수행한다.
 
+> **v1.2 확장 설계(승인 대기)**: `VIEW`, 가상 테이블(`FTS5`/`RTREE`), `BLOB`/`>4KB TEXT` PK `WITHOUT ROWID`, `rowid` 가려진 키 없는 테이블 및 `>4 MB` SQL 쿼리 탭에서 발생하는 `HANDLE_EXPIRED` 해소는 [12-lazy-cell-handle-reliability.md](./12-lazy-cell-handle-reliability.md)와 [ADR-0007](../docs/adr/0007-read-addressable-lazy-cell-handles.md)에 별도 정의한다.
+
 ### 2.5 안전한 인라인 vs 멀티라인 편집 분기 (`resolveEditSurface`)
 
 편집 가능 상태에서 셀을 더블클릭했을 때 아래 규칙에 따라 편집 방식을 자동 선택한다.
