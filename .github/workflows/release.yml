@@ -1,0 +1,65 @@
+name: Release
+
+# 1) main에 push되면 release-please가 Conventional Commits(feat:/fix:/...)를 분석해
+#    버전 상승 + CHANGELOG 갱신이 담긴 "Release PR"을 자동 생성/갱신합니다.
+# 2) 그 PR을 머지하면 태그(vX.Y.Z)와 GitHub Release가 만들어지고,
+#    같은 워크플로의 publish 잡이 빌드 → VSIX 첨부 → Marketplace / Open VSX 게시를 수행합니다.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.rp.outputs.release_created }}
+      tag_name: ${{ steps.rp.outputs.tag_name }}
+    steps:
+      - id: rp
+        uses: googleapis/release-please-action@v4
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  publish:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # Release에 VSIX 첨부
+      id-token: write   # Marketplace Trusted Publishing(OIDC)
+    env:
+      OVSX_PAT: ${{ secrets.OVSX_PAT }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run compile
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run package
+      - name: Locate VSIX
+        id: vsix
+        run: echo "path=$(ls *.vsix | head -n 1)" >> "$GITHUB_OUTPUT"
+      - name: Attach VSIX to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ needs.release-please.outputs.tag_name }}" "${{ steps.vsix.outputs.path }}" --clobber
+      # PAT 없이 OIDC로 인증. Marketplace에 Trusted Publishing 정책을 만든 뒤
+      # 저장소 변수 PUBLISH_MARKETPLACE=true 로 켭니다.
+      - name: Publish to VS Code Marketplace (Trusted Publishing)
+        if: ${{ vars.PUBLISH_MARKETPLACE == 'true' }}
+        run: npx @vscode/vsce@latest publish --oidc --packagePath "${{ steps.vsix.outputs.path }}"
+      - name: Publish to Open VSX
+        if: ${{ env.OVSX_PAT != '' }}
+        run: npx ovsx publish "${{ steps.vsix.outputs.path }}" -p "$OVSX_PAT"
