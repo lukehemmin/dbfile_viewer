@@ -130,6 +130,21 @@ export function resolveTableEditability(params: {
   return { editable: false, reason: 'no-unique-key' };
 }
 
+/**
+ * Returns the hidden row-address alias column (`'rowid'` / `'_rowid_'` / `'oid'`)
+ * that must be projected as `"__dbv_rowid"` when selecting pages, or `null` when
+ * declared key columns identify rows or the relation has no hidden row address.
+ */
+export function resolveReadAddressColumn(detail: {
+  readonly editability: TableEditability;
+  readonly rowAddressColumn?: string;
+}): string | null {
+  if (detail.editability.editable) {
+    return detail.editability.identityKind === 'rowid' ? 'rowid' : null;
+  }
+  return detail.rowAddressColumn ?? null;
+}
+
 export function driverCellToKeyScalar(cell: DriverCell): KeyScalar | null {
   if (typeof cell === 'number' && Number.isFinite(cell)) {
     if (Number.isInteger(cell) && Number.isSafeInteger(cell)) {
@@ -143,8 +158,13 @@ export function driverCellToKeyScalar(cell: DriverCell): KeyScalar | null {
   if (typeof cell === 'string') {
     return { t: 's', v: cell };
   }
-  if (cell !== null && typeof cell === 'object' && '$k' in cell && cell.$k === 'blob' && cell.spilledBody) {
-    return { t: 'u', v: bytesToBase64(cell.spilledBody) };
+  if (cell !== null && typeof cell === 'object') {
+    if (cell.$k === 'text-truncated' && cell.spilledBody !== undefined) {
+      return { t: 's', v: cell.spilledBody };
+    }
+    if (cell.$k === 'blob' && cell.spilledBody !== undefined) {
+      return { t: 'u', v: bytesToBase64(cell.spilledBody) };
+    }
   }
   return null;
 }

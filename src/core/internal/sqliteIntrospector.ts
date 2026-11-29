@@ -67,7 +67,7 @@ export function isWithoutRowIdSql(createSql: string | null): boolean {
 
 export interface SqliteRawExecutor {
   all<T extends Record<string, unknown>>(sql: string, params?: readonly unknown[]): T[];
-  canSelectRowid(schema: string, table: string): boolean;
+  canSelectRowid(schema: string, table: string, alias?: string): boolean;
 }
 
 function asInt(val: unknown): number {
@@ -334,6 +334,20 @@ export function buildSqliteTableDetail(
     indexes,
   });
 
+  // Read-only row-address discovery for virtual tables ('rowid') and rowid-shadowed tables ('_rowid_'/'oid').
+  // Strictly read-only metadata: never alters TableEditability.
+  const declaredColNamesLower = new Set(rawCols.map((c) => asStr(c.name).toLowerCase()));
+  let rowAddressColumn: string | undefined;
+  if (!editability.editable && kind !== 'view' && !withoutRowId) {
+    for (const alias of ['rowid', '_rowid_', 'oid'] as const) {
+      if (declaredColNamesLower.has(alias)) continue;
+      if (exec.canSelectRowid(schema, ref.name, alias)) {
+        rowAddressColumn = alias;
+        break;
+      }
+    }
+  }
+
   const undoEligibility =
     triggers.length > 0
       ? ({ undoable: false, reason: 'table-has-triggers' } as const)
@@ -364,5 +378,6 @@ export function buildSqliteTableDetail(
     editability,
     undoEligibility,
     estimatedRows,
+    rowAddressColumn,
   };
 }

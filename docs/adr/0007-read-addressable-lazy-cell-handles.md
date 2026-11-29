@@ -1,5 +1,5 @@
 ---
-Status: proposed
+Status: accepted
 ---
 
 # 읽기 전용 행 주소 분리와 3계층 Cell Reference 해소(`LazyCellResolver`)

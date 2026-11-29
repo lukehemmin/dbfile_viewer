@@ -725,4 +725,232 @@ describe('DatabaseSession & SessionEditor seam', () => {
       await session.close();
     });
   });
+
+  it('handles >4KB TEXT PK edits, degrades >64KiB PK pages cleanly without null keys, and enforces integrity & context errors on views/RTREE', async () => {
+    await withTempDir(async (dir) => {
+      const dbPath = path.join(dir, 'text_and_huge_pk.db');
+      const db = new DatabaseSync(dbPath);
+      const longPk = `PK-${'X'.repeat(5000)}`;
+      const hugePk = Buffer.alloc(70_000, 0x3b);
+      const smallBlob = Buffer.alloc(12_000, 0x4c);
+      const longNote = 'N'.repeat(6000);
+
+      db.exec(`
+        CREATE TABLE text_pk_wor (pk TEXT PRIMARY KEY, payload BLOB) WITHOUT ROWID;
+        CREATE TABLE huge_pk_wor (pk BLOB PRIMARY KEY, note TEXT) WITHOUT ROWID;
+        CREATE TABLE src_docs (id INTEGER PRIMARY KEY, body TEXT, data BLOB);
+        CREATE VIEW v_docs AS SELECT id, body, data FROM src_docs;
+      `);
+      db.prepare('INSERT INTO text_pk_wor VALUES (?, ?)').run(longPk, smallBlob);
+      db.prepare('INSERT INTO huge_pk_wor VALUES (?, ?)').run(hugePk, longNote);
+      db.prepare('INSERT INTO src_docs VALUES (1, ?, ?)').run(longNote, smallBlob);
+      db.close();
+
+      const { ports } = createTestPorts(dir);
+      const opened = await openDatabaseSession(fileSourceFromPath(dbPath), {
+        driverFactories: [createNodeSqliteDriverFactory(WORKER_PATH)],
+        ports,
+      });
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) return;
+      const session = opened.data;
+
+      try {
+        // 1. >4KB TEXT PK WITHOUT ROWID stays editable and resolves lazy handles
+        const tPage = await session.getPage({ schema: 'main', name: 'text_pk_wor' });
+        expect(tPage.ok && tPage.data.editable).toBe(true);
+        if (!tPage.ok || !tPage.data.editable) return;
+        const tRow = tPage.data.rows[0]!;
+        expect(typeof tRow.key === 'string' && tRow.key.length > 0).toBe(true);
+        if (tRow.cells.payload && typeof tRow.cells.payload === 'object' && '$t' in tRow.cells.payload && tRow.cells.payload.$t === 'blob') {
+          const b = await session.getBlob(tRow.cells.payload.ref, { offset: 0, length: 64 });
+          expect(b.ok && b.data.totalBytes === 12_000).toBe(true);
+        }
+        const ed = (await session.unlockEditing()).ok ? session.editor! : null!;
+        const nextBlob = Buffer.from([9, 8, 7]);
+        const upd = await ed.updateRow({ schema: 'main', name: 'text_pk_wor' }, tRow.key, [
+          {
+            column: 'payload',
+            expected: tRow.cells.payload as { readonly $t: 'blob'; readonly bytes: number; readonly previewHex: string; readonly ref: never },
+            next: { $t: 'blob', base64: nextBlob.toString('base64') },
+          },
+        ]);
+        expect(upd.ok).toBe(true);
+        const undoUpd = await ed.undo();
+        expect(undoUpd.ok).toBe(true);
+
+        // 2. >64KiB BLOB PK WITHOUT ROWID degrades page cleanly to read-only (no null RowKey leak) while inspecting works
+        const hPage = await session.getPage({ schema: 'main', name: 'huge_pk_wor' });
+        expect(hPage.ok && !hPage.data.editable && hPage.data.nonEditableReason === 'no-unique-key').toBe(true);
+        if (!hPage.ok) return;
+        const hPk = hPage.data.rows[0]?.cells.pk;
+        const hNote = hPage.data.rows[0]?.cells.note;
+        if (hPk && typeof hPk === 'object' && '$t' in hPk && hPk.$t === 'blob') {
+          const chunk = await session.getBlob(hPk.ref, { offset: 65_536, length: 128 });
+          expect(chunk.ok && chunk.data.totalBytes === 70_000).toBe(true);
+        }
+        if (hNote && typeof hNote === 'object' && '$t' in hNote && hNote.$t === 'text-truncated') {
+          const nRes = await session.getCellText(hNote.handle);
+          expect(nRes.ok && nRes.data.text === longNote).toBe(true);
+        }
+
+        // 3. View row drift/deletion returns table-context HANDLE_EXPIRED fail-closed
+        const vPage = await session.getPage({ schema: 'main', name: 'v_docs' });
+        expect(vPage.ok).toBe(true);
+        if (!vPage.ok) return;
+        const vBlob = vPage.data.rows[0]?.cells.data;
+        const vText = vPage.data.rows[0]?.cells.body;
+
+        await ed.executeSql('DELETE FROM src_docs WHERE id = 1');
+
+        if (vBlob && typeof vBlob === 'object' && '$t' in vBlob && vBlob.$t === 'blob') {
+          const expBlob = await session.getBlob(vBlob.ref, { offset: 0, length: 64 });
+          expect(expBlob).toMatchObject({
+            ok: false,
+            error: { code: 'HANDLE_EXPIRED', message: 'Cell data changed or expired; refresh table view.' },
+          });
+        }
+        if (vText && typeof vText === 'object' && '$t' in vText && vText.$t === 'text-truncated') {
+          const expText = await session.getCellText(vText.handle);
+          expect(expText).toMatchObject({
+            ok: false,
+            error: { code: 'HANDLE_EXPIRED', message: 'Cell data changed or expired; refresh table view.' },
+          });
+        }
+      } finally {
+        await session.close();
+      }
+    });
+  });
+
+  it('resolves >4MB single and >8MB cumulative ad-hoc SQL BLOBs via CTE slicing while blocking unsafe replays and drift', async () => {
+    await withTempDir(async (dir) => {
+      const dbPath = path.join(dir, 'large_sql_blobs.db');
+      const db = new DatabaseSync(dbPath);
+      const blob5Mb = Buffer.alloc(5 * 1024 * 1024);
+      for (let i = 0; i < blob5Mb.length; i++) blob5Mb[i] = (i * 13 + 7) & 0xff;
+      const blob3_5MbA = Buffer.alloc(3_600_000, 0x1a);
+      const blob3_5MbB = Buffer.alloc(3_600_000, 0x2b);
+      const blob3_5MbC = Buffer.alloc(3_600_000, 0x3c);
+
+      db.exec('CREATE TABLE blobs (id INTEGER PRIMARY KEY, b BLOB);');
+      const ins = db.prepare('INSERT INTO blobs VALUES (?, ?)');
+      ins.run(1, blob5Mb);
+      ins.run(2, blob3_5MbA);
+      ins.run(3, blob3_5MbB);
+      ins.run(4, blob3_5MbC);
+      db.close();
+
+      const { ports } = createTestPorts(dir);
+      const opened = await openDatabaseSession(fileSourceFromPath(dbPath), {
+        driverFactories: [createNodeSqliteDriverFactory(WORKER_PATH)],
+        ports,
+      });
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) return;
+      const session = opened.data;
+
+      try {
+        // 1. Single >4MB BLOB + >8MB cumulative (row 1..4 = ~15.8 MB total) + slice window reuse
+        const qRes = await session.query('SELECT a.id, a.b, b.b FROM blobs a JOIN blobs b ON a.id = b.id ORDER BY a.id ASC');
+        expect(qRes.ok).toBe(true);
+        if (!qRes.ok) return;
+
+        // First row is 5 MB BLOB (never in 8MB LRU cache) AND also test duplicate column names a.b / b.b
+        const row0Col1 = qRes.data.rows[0]?.[1];
+        const row0Col2 = qRes.data.rows[0]?.[2];
+        const row3Col1 = qRes.data.rows[3]?.[1];
+        expect(row0Col1 && typeof row0Col1 === 'object' && '$t' in row0Col1 && row0Col1.$t === 'blob').toBe(true);
+        if (row0Col1 && typeof row0Col1 === 'object' && '$t' in row0Col1 && row0Col1.$t === 'blob') {
+          const c1 = await session.getBlob(row0Col1.ref, { offset: 4_194_304, length: 64 });
+          expect(c1.ok && c1.data.totalBytes === blob5Mb.byteLength).toBe(true);
+          if (c1.ok) {
+            expect(Buffer.from(c1.data.bytesBase64, 'base64')).toEqual(blob5Mb.subarray(4_194_304, 4_194_368));
+          }
+          // Adjacent 4KB chunk inside same aligned window
+          const c2 = await session.getBlob(row0Col1.ref, { offset: 4_198_400, length: 32 });
+          expect(c2.ok).toBe(true);
+          if (c2.ok) {
+            expect(Buffer.from(c2.data.bytesBase64, 'base64')).toEqual(blob5Mb.subarray(4_198_400, 4_198_432));
+          }
+        }
+        if (row0Col2 && typeof row0Col2 === 'object' && '$t' in row0Col2 && row0Col2.$t === 'blob') {
+          const cDup = await session.getBlob(row0Col2.ref, { offset: 128, length: 32 });
+          expect(cDup.ok).toBe(true);
+          if (cDup.ok) {
+            expect(Buffer.from(cDup.data.bytesBase64, 'base64')).toEqual(blob5Mb.subarray(128, 160));
+          }
+        }
+        if (row3Col1 && typeof row3Col1 === 'object' && '$t' in row3Col1 && row3Col1.$t === 'blob') {
+          const c3 = await session.getBlob(row3Col1.ref, { offset: 0, length: 16 });
+          expect(c3.ok && c3.data.totalBytes === blob3_5MbC.byteLength).toBe(true);
+        }
+
+        // 2. WITH RECURSIVE + trailing comment + semicolon
+        const cteQ = await session.query(
+          'WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 3)\nSELECT x, (SELECT b FROM blobs WHERE id = 2) FROM cnt; -- trailing comment',
+        );
+        expect(cteQ.ok).toBe(true);
+        if (cteQ.ok) {
+          const bCell = cteQ.data.rows[2]?.[1];
+          if (bCell && typeof bCell === 'object' && '$t' in bCell && bCell.$t === 'blob') {
+            const bRes = await session.getBlob(bCell.ref, { offset: 1000, length: 32 });
+            expect(bRes.ok && bRes.data.totalBytes === blob3_5MbA.byteLength).toBe(true);
+          }
+        }
+
+        // 3. Non-deterministic randomblob: small (<=256KB) hits RAM cache, large (>256KB) fails closed cleanly
+        const smallRand = await session.query('SELECT randomblob(16384)');
+        expect(smallRand.ok).toBe(true);
+        if (smallRand.ok) {
+          const cell = smallRand.data.rows[0]?.[0];
+          if (cell && typeof cell === 'object' && '$t' in cell && cell.$t === 'blob') {
+            const r1 = await session.getBlob(cell.ref, { offset: 0, length: 64 });
+            const r2 = await session.getBlob(cell.ref, { offset: 64, length: 64 });
+            expect(r1.ok && r2.ok).toBe(true);
+          }
+        }
+
+        const bigRand = await session.query('SELECT randomblob(500000)');
+        expect(bigRand.ok).toBe(true);
+        if (bigRand.ok) {
+          const cell = bigRand.data.rows[0]?.[0];
+          if (cell && typeof cell === 'object' && '$t' in cell && cell.$t === 'blob') {
+            const drifted = await session.getBlob(cell.ref, { offset: 0, length: 64 });
+            expect(drifted).toMatchObject({
+              ok: false,
+              error: {
+                code: 'HANDLE_EXPIRED',
+                message: 'Query result cell handle expired or value changed; re-run query.',
+              },
+            });
+          }
+        }
+
+        // 4. Mutating INSERT ... RETURNING >4MB is never re-executed (returns HANDLE_EXPIRED)
+        const ed = (await session.unlockEditing()).ok ? session.editor! : null!;
+        const insRet = await ed.executeSql('INSERT INTO blobs VALUES (99, zeroblob(5000000)) RETURNING id, b');
+        expect(insRet.ok).toBe(true);
+        if (insRet.ok) {
+          const out = insRet.data.statements[0];
+          if (out?.kind === 'rows') {
+            const retCell = out.rows[0]?.[1];
+            if (retCell && typeof retCell === 'object' && '$t' in retCell && retCell.$t === 'blob') {
+              const exp = await session.getBlob(retCell.ref, { offset: 0, length: 64 });
+              expect(exp).toMatchObject({ ok: false, error: { code: 'HANDLE_EXPIRED' } });
+            }
+          }
+        }
+
+        // 5. refresh() clears registered QuerySources -> prior query ref expires cleanly
+        if (row0Col1 && typeof row0Col1 === 'object' && '$t' in row0Col1 && row0Col1.$t === 'blob') {
+          await session.refresh();
+          const postRefresh = await session.getBlob(row0Col1.ref, { offset: 0, length: 64 });
+          expect(postRefresh).toMatchObject({ ok: false, error: { code: 'HANDLE_EXPIRED' } });
+        }
+      } finally {
+        await session.close();
+      }
+    });
+  });
 });

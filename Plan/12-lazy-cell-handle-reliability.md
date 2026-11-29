@@ -1,6 +1,6 @@
 # 12. 읽기 전용·특수 PK 테이블 및 대용량 쿼리 Cell Reference 신뢰성 설계 (v1.2 계획)
 
-> **관련 결정**: [ADR-0007](../docs/adr/0007-read-addressable-lazy-cell-handles.md) (`Status: proposed` — **사용자 승인 후 구현 착수**) · **용어**: [GLOSSARY.md](../GLOSSARY.md) (**Row Key**, **Cell Value**, **Cell Reference**)
+> **관련 결정**: [ADR-0007](../docs/adr/0007-read-addressable-lazy-cell-handles.md) (`Status: accepted` — **구현 및 검증 완료**) · **용어**: [GLOSSARY.md](../GLOSSARY.md) (**Row Key**, **Cell Value**, **Cell Reference**)
 
 ---
 

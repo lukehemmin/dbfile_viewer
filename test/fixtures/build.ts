@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import type { DatabaseSource, FileDatabaseSource, VirtualFilePort } from '../../src/core/driverPort';
 import type {
@@ -21,7 +22,7 @@ export async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T
   try {
     return await fn(dir);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }
 
@@ -29,7 +30,7 @@ export function fileSourceFromPath(filePath: string, opts?: { readonly isWritabl
   const st = fs.statSync(filePath);
   return {
     kind: 'sqlite-file',
-    uri: `file://${filePath}`,
+    uri: pathToFileURL(filePath).href,
     label: path.basename(filePath),
     fsPath: filePath,
     sizeBytes: opts?.sizeBytes ?? st.size,
@@ -276,14 +277,14 @@ export class TempBackupStoragePort implements BackupStoragePort {
     const backupDir = path.join(this.dir, 'backups');
     fs.mkdirSync(backupDir, { recursive: true });
     const file = path.join(backupDir, `${++this.seq}-${source.label}.bak`);
-    return { backupUri: `file://${file}`, fsPath: file };
+    return { backupUri: pathToFileURL(file).href, fsPath: file };
   }
 
   async writeBytes(backupUri: string, bytes: Uint8Array): Promise<SnapshotBackupInfo> {
     if (this.failNextBackup) {
       throw new Error('Injected backup writeBytes failure');
     }
-    const p = new URL(backupUri).pathname;
+    const p = fileURLToPath(backupUri);
     fs.writeFileSync(p, bytes);
     const info: SnapshotBackupInfo = { uri: backupUri, createdAt: Date.now(), byteLength: bytes.byteLength };
     this.created.push(info);
@@ -294,8 +295,8 @@ export class TempBackupStoragePort implements BackupStoragePort {
     if (this.failNextBackup) {
       throw new Error('Injected backup copyFile failure');
     }
-    const src = new URL(sourceUri).pathname;
-    const dst = new URL(backupUri).pathname;
+    const src = fileURLToPath(sourceUri);
+    const dst = fileURLToPath(backupUri);
     fs.copyFileSync(src, dst);
     const st = fs.statSync(dst);
     const info: SnapshotBackupInfo = { uri: backupUri, createdAt: Date.now(), byteLength: st.size };
@@ -304,7 +305,7 @@ export class TempBackupStoragePort implements BackupStoragePort {
   }
 
   async stat(uri: string): Promise<{ readonly byteLength: number }> {
-    const p = new URL(uri).pathname;
+    const p = fileURLToPath(uri);
     return { byteLength: fs.statSync(p).size };
   }
 

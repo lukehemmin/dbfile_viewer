@@ -58,14 +58,16 @@ export type DriverCell =
       readonly $k: 'text-truncated';
       readonly preview: string;
       readonly totalBytes: number;
-      readonly contentHash: string;
+      readonly contentHash: string | null;
+      readonly tailBase64?: string;
       readonly spilledBody?: string;
     }
   | {
       readonly $k: 'blob';
       readonly bytes: number;
       readonly previewHex: string;
-      readonly contentHash: string;
+      readonly contentHash: string | null;
+      readonly tailBase64?: string;
       readonly spilledBody?: Uint8Array;
     };
 
@@ -75,6 +77,12 @@ export interface DriverQueryOptions {
   readonly maxRows: number;
   readonly inlineLimits: InlineLimits | 'unbounded';
   readonly retainSpilloverBytes?: number;
+  /** Optional column-name allowlist restricting `retainSpilloverBytes` (empty array retains 0 columns). */
+  readonly retainSpilloverColumns?: readonly string[];
+  /** Maximum cell byte length to compute full SHA-256 hash on initial scan (`undefined` defaults to 4 MiB). */
+  readonly maxHashBytes?: number;
+  /** Hint for read-only re-materialization queries. */
+  readonly readOnly?: boolean;
   readonly timeoutMs?: number;
 }
 

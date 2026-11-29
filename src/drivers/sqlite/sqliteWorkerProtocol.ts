@@ -34,6 +34,8 @@ export type WorkerRequestPayload =
       readonly maxRows: number;
       readonly inlineLimits: DriverQueryOptions['inlineLimits'];
       readonly retainSpilloverBytes?: number;
+      readonly retainSpilloverColumns?: readonly string[];
+      readonly maxHashBytes?: number;
     }
   | {
       readonly kind: 'executeBatch';

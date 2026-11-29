@@ -7,7 +7,7 @@
  */
 
 import sqlite3InitModule, { type Database, type Sqlite3Static, type SqlValue } from '@sqlite.org/sqlite-wasm';
-import { shapeRawValueForDriver } from '../../core/internal/resultSerializer';
+import { resolveColumnSpilloverLimit, shapeRawValueForDriver } from '../../core/internal/resultSerializer';
 import {
   buildSqliteCatalog,
   buildSqliteTableDetail,
@@ -239,9 +239,9 @@ class WebWasmSqliteDriver implements DatabaseDriver {
           stmt.finalize();
         }
       },
-      canSelectRowid: (schema: string, table: string): boolean => {
+      canSelectRowid: (schema: string, table: string, alias = 'rowid'): boolean => {
         try {
-          const stmt = db.prepare(`SELECT "rowid" FROM ${quoteSqliteIdent(schema)}.${quoteSqliteIdent(table)} LIMIT 0`);
+          const stmt = db.prepare(`SELECT ${quoteSqliteIdent(alias)} FROM ${quoteSqliteIdent(schema)}.${quoteSqliteIdent(table)} LIMIT 0`);
           stmt.finalize();
           return true;
         } catch {
@@ -295,7 +295,14 @@ class WebWasmSqliteDriver implements DatabaseDriver {
     return {
       columns,
       rows: sliced.map((r) =>
-        r.map((val) => shapeRawValueForDriver(val, opts.inlineLimits, opts.retainSpilloverBytes ?? 0)),
+        r.map((val, cIdx) =>
+          shapeRawValueForDriver(
+            val,
+            opts.inlineLimits,
+            resolveColumnSpilloverLimit(columns[cIdx] ?? '', opts.retainSpilloverBytes ?? 0, opts.retainSpilloverColumns),
+            opts.maxHashBytes,
+          ),
+        ),
       ),
       truncated,
       elapsedMs: Math.max(0, Math.round(performance.now() - t0)),
@@ -372,7 +379,7 @@ class WebWasmSqliteDriver implements DatabaseDriver {
               conflictCurrentRow = {
                 columns: cur.columns,
                 rows: cur.rows.slice(0, 1).map((r) =>
-                  r.map((v) => shapeRawValueForDriver(v, { maxTextBytes: 4096, blobPreviewBytes: 32 })),
+                  r.map((v) => shapeRawValueForDriver(v, { maxTextBytes: 4096, blobPreviewBytes: 32 }, 64 * 1024)),
                 ),
               };
             }
@@ -385,7 +392,7 @@ class WebWasmSqliteDriver implements DatabaseDriver {
             returningRows = {
               columns: ret.columns,
               rows: ret.rows.slice(0, 500).map((r) =>
-                r.map((v) => shapeRawValueForDriver(v, { maxTextBytes: 4096, blobPreviewBytes: 32 })),
+                r.map((v) => shapeRawValueForDriver(v, { maxTextBytes: 4096, blobPreviewBytes: 32 }, 64 * 1024)),
               ),
             };
           }

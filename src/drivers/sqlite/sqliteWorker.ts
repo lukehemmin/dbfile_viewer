@@ -14,7 +14,7 @@ import {
   quoteSqliteIdent,
   type SqliteRawExecutor,
 } from '../../core/internal/sqliteIntrospector';
-import { shapeRawValueForDriver } from '../../core/internal/resultSerializer';
+import { resolveColumnSpilloverLimit, shapeRawValueForDriver } from '../../core/internal/resultSerializer';
 import type {
   Capabilities,
   RelationRef,
@@ -85,6 +85,8 @@ interface ActiveEngine {
     maxRows: number,
     inlineLimits: { readonly maxTextBytes: number; readonly blobPreviewBytes: number } | 'unbounded',
     retainSpilloverBytes?: number,
+    retainSpilloverColumns?: readonly string[],
+    maxHashBytes?: number,
   ): DriverQueryResult;
   executeBatch(batch: Extract<WorkerRequestMessage, { kind: 'executeBatch' }>['batch']): DriverBatchResult;
   rawExecutor(): SqliteRawExecutor;
@@ -139,6 +141,8 @@ function rowsToColumnsAndCells(
   maxRows: number,
   inlineLimits: { readonly maxTextBytes: number; readonly blobPreviewBytes: number } | 'unbounded',
   retainSpilloverBytes = 0,
+  retainSpilloverColumns?: readonly string[],
+  maxHashBytes?: number,
 ): { readonly columns: readonly string[]; readonly rows: readonly (readonly DriverCell[])[]; readonly truncated: boolean } {
   const truncated = rawRows.length > maxRows;
   const sliced = truncated ? rawRows.slice(0, maxRows) : rawRows;
@@ -150,7 +154,14 @@ function rowsToColumnsAndCells(
         : [];
 
   const rows: DriverCell[][] = sliced.map((obj) =>
-    columns.map((col) => shapeRawValueForDriver(obj[col], inlineLimits, retainSpilloverBytes)),
+    columns.map((col) =>
+      shapeRawValueForDriver(
+        obj[col],
+        inlineLimits,
+        resolveColumnSpilloverLimit(col, retainSpilloverBytes, retainSpilloverColumns),
+        maxHashBytes,
+      ),
+    ),
   );
   return { columns, rows, truncated };
 }
@@ -201,9 +212,9 @@ function openNodeSqliteEngine(
       stmt.setReadBigInts?.(true);
       return stmt.all(...params) as T[];
     },
-    canSelectRowid(schema: string, table: string): boolean {
+    canSelectRowid(schema: string, table: string, alias = 'rowid'): boolean {
       try {
-        db.prepare(`SELECT "rowid" FROM ${quoteSqliteIdent(schema)}.${quoteSqliteIdent(table)} LIMIT 0`).all();
+        db.prepare(`SELECT ${quoteSqliteIdent(alias)} FROM ${quoteSqliteIdent(schema)}.${quoteSqliteIdent(table)} LIMIT 0`).all();
         return true;
       } catch {
         return false;
@@ -228,10 +239,18 @@ function openNodeSqliteEngine(
     capabilities,
     notices,
     foreignKeysEnabled,
-    runQuery(sql, params, maxRows, inlineLimits, retainSpilloverBytes) {
+    runQuery(sql, params, maxRows, inlineLimits, retainSpilloverBytes, retainSpilloverColumns, maxHashBytes) {
       const t0 = performance.now();
       const { columns, rows } = runPreparedAll(sql, params);
-      const shaped = rowsToColumnsAndCells(rows, columns, maxRows, inlineLimits, retainSpilloverBytes);
+      const shaped = rowsToColumnsAndCells(
+        rows,
+        columns,
+        maxRows,
+        inlineLimits,
+        retainSpilloverBytes,
+        retainSpilloverColumns,
+        maxHashBytes,
+      );
       return {
         columns: shaped.columns,
         rows: shaped.rows,
@@ -295,7 +314,7 @@ function openNodeSqliteEngine(
               const shapedCur = rowsToColumnsAndCells(cur.rows, cur.columns, 1, {
                 maxTextBytes: 4096,
                 blobPreviewBytes: 32,
-              });
+              }, 64 * 1024);
               conflictCurrentRow = { columns: shapedCur.columns, rows: shapedCur.rows };
             }
             return { preImageRows: null, outcomes: [], conflictIndex: i, conflictCurrentRow };
@@ -307,7 +326,7 @@ function openNodeSqliteEngine(
             const shapedRet = rowsToColumnsAndCells(ret.rows, ret.columns, 500, {
               maxTextBytes: 4096,
               blobPreviewBytes: 32,
-            });
+            }, 64 * 1024);
             returningRows = { columns: shapedRet.columns, rows: shapedRet.rows };
           }
 
@@ -421,15 +440,16 @@ function openNodeWasmEngine(
         stmt.finalize();
       }
     },
-    canSelectRowid(schema: string, table: string): boolean {
-      const stmt = db.prepare(`SELECT "rowid" FROM ${quoteSqliteIdent(schema)}.${quoteSqliteIdent(table)} LIMIT 0`);
+    canSelectRowid(schema: string, table: string, alias = 'rowid'): boolean {
+      let stmt: WasmStmtLike | undefined;
       try {
+        stmt = db.prepare(`SELECT ${quoteSqliteIdent(alias)} FROM ${quoteSqliteIdent(schema)}.${quoteSqliteIdent(table)} LIMIT 0`);
         stmt.all();
         return true;
       } catch {
         return false;
       } finally {
-        stmt.finalize();
+        stmt?.finalize();
       }
     },
   };
@@ -451,10 +471,18 @@ function openNodeWasmEngine(
     capabilities,
     notices,
     foreignKeysEnabled,
-    runQuery(sql, params, maxRows, inlineLimits, retainSpilloverBytes) {
+    runQuery(sql, params, maxRows, inlineLimits, retainSpilloverBytes, retainSpilloverColumns, maxHashBytes) {
       const t0 = performance.now();
       const { columns, rows } = runPreparedAll(sql, params);
-      const shaped = rowsToColumnsAndCells(rows, columns, maxRows, inlineLimits, retainSpilloverBytes);
+      const shaped = rowsToColumnsAndCells(
+        rows,
+        columns,
+        maxRows,
+        inlineLimits,
+        retainSpilloverBytes,
+        retainSpilloverColumns,
+        maxHashBytes,
+      );
       return {
         columns: shaped.columns,
         rows: shaped.rows,
@@ -517,7 +545,7 @@ function openNodeWasmEngine(
               const shapedCur = rowsToColumnsAndCells(cur.rows, cur.columns, 1, {
                 maxTextBytes: 4096,
                 blobPreviewBytes: 32,
-              });
+              }, 64 * 1024);
               conflictCurrentRow = { columns: shapedCur.columns, rows: shapedCur.rows };
             }
             return { preImageRows: null, outcomes: [], conflictIndex: i, conflictCurrentRow };
@@ -529,7 +557,7 @@ function openNodeWasmEngine(
             const shapedRet = rowsToColumnsAndCells(ret.rows, ret.columns, 500, {
               maxTextBytes: 4096,
               blobPreviewBytes: 32,
-            });
+            }, 64 * 1024);
             returningRows = { columns: shapedRet.columns, rows: shapedRet.rows };
           }
 
@@ -602,6 +630,8 @@ if (parentPort) {
             msg.maxRows,
             msg.inlineLimits,
             msg.retainSpilloverBytes,
+            msg.retainSpilloverColumns,
+            msg.maxHashBytes,
           );
           port.postMessage({ reqId: msg.reqId, ok: true, data });
           break;

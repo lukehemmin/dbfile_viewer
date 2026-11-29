@@ -61,21 +61,22 @@ import {
   compileExportSql,
   compileInsertRow,
   compilePageQuery,
-  compileSelectBlobSliceByKey,
   compileSelectRowByKey,
   compileUpdateByKey,
   encodePageCursor,
   getDialectSpec,
   type SqlDialectSpec,
 } from './internal/dialectSqlBuilder';
-import { bytesToBase64, utf8Encode } from './internal/portableEncoding';
+import {
+  LazyCellResolver,
+  type ResultSetBinder,
+} from './internal/lazyCellResolver';
+import { utf8Encode } from './internal/portableEncoding';
 import {
   cellInputToDriverParam,
-  decodeRefPayload,
   DEFAULT_INLINE_LIMITS,
   driverCellToCellInput,
-  LazyHandleStore,
-  serializeDriverCell,
+  serializeExportCell,
 } from './internal/resultSerializer';
 import {
   applyPatchesToDecodedKey,
@@ -84,10 +85,12 @@ import {
   driverCellToKeyScalar,
   encodeRowKey,
   type KeyScalar,
+  keyScalarToDriverParam,
   normalizeSchemaName,
   relationKey,
+  resolveReadAddressColumn,
 } from './internal/rowIdentity';
-import { guardSqlScript } from './internal/sqlGuard';
+import { type ClassifiedStatement, guardSqlScript } from './internal/sqlGuard';
 import {
   BackupCoordinator,
   CacheCoordinator,
@@ -323,7 +326,7 @@ class DatabaseSessionImpl implements DatabaseSession {
 
   private readonly dialect: SqlDialectSpec;
   private readonly caches = new CacheCoordinator();
-  private readonly lazyStore = new LazyHandleStore();
+  private readonly cellResolver: LazyCellResolver;
   private readonly inFlight = new InFlightRegistry();
   private readonly writeQueue = new WriteQueue();
   private readonly undoStack: UndoStack;
@@ -352,6 +355,25 @@ class DatabaseSessionImpl implements DatabaseSession {
     this.capabilities = probed.capabilities;
     this.notices = probed.notices;
     this.baseReadOnlyReason = probed.readOnlyReason;
+
+    this.cellResolver = new LazyCellResolver(
+      this.dialect,
+      {
+        query: (sql, params, qOpts) =>
+          this.runCancellable(qOpts, (signal, requestId) =>
+            this.driver.query(sql, params, {
+              requestId,
+              signal,
+              maxRows: qOpts.maxRows,
+              inlineLimits: 'unbounded',
+              maxHashBytes: qOpts.maxHashBytes,
+              readOnly: qOpts.readOnly,
+            }),
+          ),
+        getTableDetail: (table, dOpts) => this.getTableDetail(table, dOpts),
+      },
+      this.capabilities.maxRecommendedBytes,
+    );
 
     if (this.capabilities.writable && config.defaultWorkingMode === 'editing') {
       this.workingMode = 'editing';
@@ -507,12 +529,12 @@ class DatabaseSessionImpl implements DatabaseSession {
     return detail;
   }
 
-  private extractRowKeyAndCells(
+  private extractRowKeys(
     detail: TableDetail,
     columns: readonly string[],
     rawRow: readonly DriverCell[],
-  ): { readonly key: RowKey | null; readonly cells: Record<string, CellValue> } {
-    let rowKey: RowKey | null = null;
+  ): { readonly editKey: RowKey | null; readonly lookupKey: DecodedRowKey | null } {
+    const schema = normalizeSchemaName(detail.ref);
     if (detail.editability.editable) {
       const keyCols = detail.editability.keyColumns;
       const scalars: KeyScalar[] = [];
@@ -531,30 +553,91 @@ class DatabaseSessionImpl implements DatabaseSession {
         scalars.push(scalar);
       }
       if (allFound) {
-        rowKey = encodeRowKey({
-          schema: normalizeSchemaName(detail.ref),
+        const decoded: DecodedRowKey = {
+          schema,
           table: detail.ref.name,
           kind: detail.editability.identityKind,
           columns: keyCols,
           values: scalars,
-        });
+        };
+        return { editKey: encodeRowKey(decoded), lookupKey: decoded };
       }
+      return { editKey: null, lookupKey: null };
     }
 
+    const readAddrCol = resolveReadAddressColumn(detail);
+    if (readAddrCol) {
+      const colIdx = columns.indexOf('__dbv_rowid');
+      const cell = colIdx >= 0 ? rawRow[colIdx] : undefined;
+      const scalar = cell !== undefined ? driverCellToKeyScalar(cell) : null;
+      if (scalar) {
+        const lookupKey: DecodedRowKey = {
+          schema,
+          table: detail.ref.name,
+          kind: 'rowid',
+          columns: [readAddrCol],
+          values: [scalar],
+        };
+        return { editKey: null, lookupKey };
+      }
+    }
+    return { editKey: null, lookupKey: null };
+  }
+
+  private serializeTableRowCells(
+    detail: TableDetail,
+    columns: readonly string[],
+    rawRow: readonly DriverCell[],
+    binder: ResultSetBinder,
+    rowOffset: number,
+    lookupKey: DecodedRowKey | null,
+  ): Record<string, CellValue> {
     const cells: Record<string, CellValue> = {};
     for (let i = 0; i < columns.length; i++) {
       const colName = columns[i];
       if (!colName || colName === '__dbv_rowid') continue;
       const rawCell = rawRow[i] ?? null;
-      cells[colName] = serializeDriverCell(rawCell, {
-        src: 'table',
-        table: detail.ref,
-        rowKey,
+      cells[colName] = binder.serializeCell(rawCell, {
+        rowOffset,
+        colIndex: i,
         column: colName,
-        cache: this.lazyStore,
+        table: detail.ref,
+        lookupKey,
       });
     }
-    return { key: rowKey, cells };
+    return cells;
+  }
+
+  private parseSingleTableRow(
+    detail: TableDetail,
+    columns: readonly string[],
+    rawRow: readonly DriverCell[],
+    fallbackDecodedKey?: DecodedRowKey,
+  ): { readonly key: RowKey | null; readonly cells: Record<string, CellValue> } {
+    const { editKey, lookupKey } = this.extractRowKeys(detail, columns, rawRow);
+    const binder = this.cellResolver.registerResultSet({
+      kind: 'ad-hoc-query',
+      statement: {
+        index: 0,
+        sql: '',
+        riskClass: 'write',
+        leadingKeyword: 'UPDATE',
+        reason: 'mutation-returning',
+        isDdl: false,
+        isQueryLike: true,
+      },
+      columns,
+      origin: 'table-view',
+    });
+    const cells = this.serializeTableRowCells(
+      detail,
+      columns,
+      rawRow,
+      binder,
+      0,
+      lookupKey ?? fallbackDecodedKey ?? null,
+    );
+    return { key: editKey, cells };
   }
 
   async getPage(
@@ -610,9 +693,7 @@ class DatabaseSessionImpl implements DatabaseSession {
         } else {
           const pivotParams = pivotRow.map((cell) => {
             const scalar = driverCellToKeyScalar(cell);
-            if (!scalar) return null;
-            if (scalar.t === 'b') return BigInt(scalar.v);
-            return scalar.v;
+            return scalar ? keyScalarToDriverParam(scalar) : null;
           });
           const rebuilt = buildKeysetFromPivotSql(
             this.dialect,
@@ -627,11 +708,31 @@ class DatabaseSessionImpl implements DatabaseSession {
         }
       }
 
+      const editKeyCols = detail.editability.editable ? detail.editability.keyColumns : [];
+      const singleIntPk =
+        detail.editability.editable &&
+        detail.editability.identityKind === 'pk' &&
+        !detail.editability.withoutRowId;
+      const isSimpleKey =
+        detail.editability.editable &&
+        (detail.editability.identityKind === 'rowid' || singleIntPk);
+      const spillover = this.cellResolver.spilloverPolicy(
+        editKeyCols.length === 0
+          ? 'page-keyless'
+          : isSimpleKey
+            ? 'page-simple-key'
+            : 'page-complex-key',
+      );
+
       const raw = await this.driver.query(finalSql, finalParams, {
         requestId,
         signal,
         maxRows: compiled.limit + 1,
         inlineLimits: DEFAULT_INLINE_LIMITS,
+        retainSpilloverBytes: spillover.retainSpilloverBytes,
+        retainSpilloverColumns:
+          spillover.retainSpilloverBytes > 0 ? editKeyCols : undefined,
+        maxHashBytes: spillover.maxHashBytes,
         timeoutMs: this.config.queryTimeoutMs,
       });
 
@@ -664,11 +765,37 @@ class DatabaseSessionImpl implements DatabaseSession {
         prevCursor: null,
       } as const;
 
-      if (detail.editability.editable && this.capabilities.writable) {
-        const rows: EditableRow[] = sliced.map((r) => {
-          const parsed = this.extractRowKeyAndCells(detail, raw.columns, r);
-          return { key: parsed.key as RowKey, cells: parsed.cells };
-        });
+      const binder = this.cellResolver.registerResultSet({
+        kind: 'table-page',
+        table: detail.ref,
+        sql: strategy === 'offset' ? compiled.baseSql : finalSql,
+        params: strategy === 'offset' ? compiled.baseParams : finalParams,
+        columns: raw.columns,
+      });
+      const baseOffset = strategy === 'offset' ? compiled.offset : 0;
+
+      const parsedRows = sliced.map((r, rIdx) => {
+        const { editKey, lookupKey } = this.extractRowKeys(detail, raw.columns, r);
+        const cells = this.serializeTableRowCells(
+          detail,
+          raw.columns,
+          r,
+          binder,
+          baseOffset + rIdx,
+          lookupKey,
+        );
+        return { editKey, cells };
+      });
+
+      if (
+        detail.editability.editable &&
+        this.capabilities.writable &&
+        parsedRows.every((r) => r.editKey !== null)
+      ) {
+        const rows: EditableRow[] = parsedRows.map((r) => ({
+          key: r.editKey!,
+          cells: r.cells,
+        }));
         const page: TablePage = {
           editable: true,
           table: detail.ref,
@@ -678,16 +805,18 @@ class DatabaseSessionImpl implements DatabaseSession {
           rows,
           pagination,
         };
-        if (pageCacheKey) this.caches.setFirstPage(pageCacheKey, page);
+        if (pageCacheKey && !binder.usedQueryRef()) {
+          this.caches.setFirstPage(pageCacheKey, page);
+        }
         return page;
       }
 
       const reason = detail.editability.editable
-        ? 'capability-unsupported'
+        ? this.capabilities.writable
+          ? 'no-unique-key'
+          : 'capability-unsupported'
         : detail.editability.reason;
-      const roRows = sliced.map((r) => ({
-        cells: this.extractRowKeyAndCells(detail, raw.columns, r).cells,
-      }));
+      const roRows = parsedRows.map((r) => ({ cells: r.cells }));
       const page: TablePage = {
         editable: false,
         nonEditableReason: reason,
@@ -696,7 +825,9 @@ class DatabaseSessionImpl implements DatabaseSession {
         rows: roRows,
         pagination,
       };
-      if (pageCacheKey) this.caches.setFirstPage(pageCacheKey, page);
+      if (pageCacheKey && !binder.usedQueryRef()) {
+        this.caches.setFirstPage(pageCacheKey, page);
+      }
       return page;
     });
   }
@@ -795,39 +926,7 @@ class DatabaseSessionImpl implements DatabaseSession {
     opts?: RequestOptions,
   ): Promise<SessionResult<{ readonly text: string; readonly totalBytes: number }>> {
     if (this.closed) return this.closedErr();
-    const decoded = decodeRefPayload(handle);
-    if (!decoded || decoded.kind !== 'text') {
-      return { ok: false, error: { code: 'INVALID_REQUEST', message: 'Invalid cell handle.' } };
-    }
-
-    if (decoded.src === 'cache') {
-      const hit = this.lazyStore.get(decoded.cacheId);
-      if (!hit || hit.text === undefined) {
-        return {
-          ok: false,
-          error: { code: 'HANDLE_EXPIRED', message: 'Ad-hoc result handle expired; re-run query.' },
-        };
-      }
-      return { ok: true, data: { text: hit.text, totalBytes: hit.byteLength } };
-    }
-
-    return this.runCancellable(opts, async (signal, requestId) => {
-      const ref: RelationRef = { schema: decoded.schema, name: decoded.table };
-      const detail = await this.ensureTableDetail(ref, signal);
-      const rowKey = decodeRowKey(decoded.rowKey, ref);
-      if (!rowKey) throw new Error('INVALID_ARGUMENT:Invalid RowKey in CellHandle');
-      const selectSql = compileSelectRowByKey(this.dialect, detail, rowKey);
-      const res = await this.driver.query(selectSql.sql, selectSql.params, {
-        requestId,
-        signal,
-        maxRows: 1,
-        inlineLimits: 'unbounded',
-      });
-      const colIdx = res.columns.indexOf(decoded.column);
-      const cell = colIdx >= 0 ? res.rows[0]?.[colIdx] : null;
-      const text = typeof cell === 'string' ? cell : cell === null ? '' : String(cell);
-      return { text, totalBytes: utf8Encode(text).byteLength };
-    });
+    return this.cellResolver.resolveText(handle, opts);
   }
 
   async getBlob(
@@ -835,72 +934,36 @@ class DatabaseSessionImpl implements DatabaseSession {
     opts?: RequestOptions & { readonly offset?: number; readonly length?: number },
   ): Promise<SessionResult<{ readonly bytesBase64: string; readonly totalBytes: number; readonly offset: number }>> {
     if (this.closed) return this.closedErr();
-    const decoded = decodeRefPayload(ref);
-    if (!decoded || decoded.kind !== 'blob') {
-      return { ok: false, error: { code: 'INVALID_REQUEST', message: 'Invalid blob reference.' } };
-    }
-    if (
-      (opts?.offset !== undefined && (!Number.isSafeInteger(opts.offset) || opts.offset < 0)) ||
-      (opts?.length !== undefined && (!Number.isSafeInteger(opts.length) || opts.length < 0))
-    ) {
-      return { ok: false, error: { code: 'INVALID_REQUEST', message: 'Invalid blob offset or length.' } };
-    }
-    const sliceOffset = opts?.offset ?? 0;
-    const sliceLen = opts?.length;
+    return this.cellResolver.resolveBlob(ref, opts);
+  }
 
-    const sliceBytes = (bytes: Uint8Array) => {
-      const end = sliceLen !== undefined ? sliceOffset + sliceLen : bytes.byteLength;
-      return {
-        bytesBase64: bytesToBase64(bytes.subarray(sliceOffset, end)),
-        totalBytes: bytes.byteLength,
-        offset: sliceOffset,
-      };
-    };
-
-    if (decoded.src === 'cache') {
-      const hit = this.lazyStore.get(decoded.cacheId);
-      if (!hit || !hit.bytes) {
-        return {
-          ok: false,
-          error: { code: 'HANDLE_EXPIRED', message: 'Ad-hoc BLOB handle expired; re-run query.' },
-        };
-      }
-      return { ok: true, data: sliceBytes(hit.bytes) };
-    }
-
-    return this.runCancellable(opts, async (signal, requestId) => {
-      const rel: RelationRef = { schema: decoded.schema, name: decoded.table };
-      const detail = await this.ensureTableDetail(rel, signal);
-      const rowKey = decodeRowKey(decoded.rowKey, rel);
-      if (!rowKey) throw new Error('INVALID_ARGUMENT:Invalid RowKey in BlobRef');
-      const selectSlice = compileSelectBlobSliceByKey(
-        this.dialect,
-        detail,
-        rowKey,
-        decoded.column,
-        sliceOffset,
-        sliceLen,
-      );
-      const res = await this.driver.query(selectSlice.sql, selectSlice.params, {
-        requestId,
-        signal,
-        maxRows: 1,
-        inlineLimits: 'unbounded',
-      });
-      const chunkCell = res.rows[0]?.[0] ?? null;
-      let chunkBytes: Uint8Array = new Uint8Array();
-      if (chunkCell !== null && typeof chunkCell === 'object' && '$k' in chunkCell && chunkCell.$k === 'blob') {
-        chunkBytes = chunkCell.spilledBody ?? new Uint8Array();
-      } else if (typeof chunkCell === 'string') {
-        chunkBytes = utf8Encode(chunkCell);
-      }
-      const totalBytes = isSimpleNumber(res.rows[0]?.[1] ?? chunkBytes.byteLength);
-      return {
-        bytesBase64: bytesToBase64(chunkBytes),
-        totalBytes,
-        offset: sliceOffset,
-      };
+  private serializeQueryOutcomeRows(
+    stmt: ClassifiedStatement,
+    columns: readonly string[],
+    rawRows: readonly (readonly DriverCell[])[],
+    maxRows: number,
+  ): { readonly truncated: boolean; readonly rows: readonly (readonly CellValue[])[] } {
+    const truncated = rawRows.length > maxRows;
+    const sliced = truncated ? rawRows.slice(0, maxRows) : rawRows;
+    const binder = this.cellResolver.registerResultSet({
+      kind: 'ad-hoc-query',
+      statement: stmt,
+      columns,
+      origin: 'sql-query',
     });
+    return {
+      truncated,
+      rows: sliced.map((r, rIdx) =>
+        r.map((c, cIdx) =>
+          binder.serializeCell(c, {
+            rowOffset: rIdx,
+            colIndex: cIdx,
+            column: columns[cIdx] ?? '',
+            lookupKey: null,
+          }),
+        ),
+      ),
+    };
   }
 
   async query(
@@ -940,6 +1003,9 @@ class DatabaseSessionImpl implements DatabaseSession {
 
     const stmt = report.statements[0]!;
     const maxRows = Math.max(1, Math.min(opts?.maxRows ?? this.config.maxRowsPerMessage, this.config.maxRowsPerMessage));
+    const spillover = this.cellResolver.spilloverPolicy(
+      this.cellResolver.isStatementWrappable(stmt) ? 'query-wrappable' : 'query-ephemeral',
+    );
 
     return this.runCancellable(opts, async (signal, requestId) => {
       const res = await this.driver.query(stmt.sql, [], {
@@ -947,15 +1013,15 @@ class DatabaseSessionImpl implements DatabaseSession {
         signal,
         maxRows: maxRows + 1,
         inlineLimits: DEFAULT_INLINE_LIMITS,
-        retainSpilloverBytes: 4 * 1024 * 1024,
+        retainSpilloverBytes: spillover.retainSpilloverBytes,
+        maxHashBytes: spillover.maxHashBytes,
         timeoutMs: this.config.queryTimeoutMs,
       });
-      const truncated = res.rows.length > maxRows;
-      const sliced = truncated ? res.rows.slice(0, maxRows) : res.rows;
+      const serialized = this.serializeQueryOutcomeRows(stmt, res.columns, res.rows, maxRows);
       return {
         columns: res.columns,
-        rows: sliced.map((r) => r.map((c) => serializeDriverCell(c, { src: 'query', cache: this.lazyStore }))),
-        truncated,
+        rows: serialized.rows,
+        truncated: serialized.truncated,
         elapsedMs: res.elapsedMs,
       };
     });
@@ -1021,9 +1087,7 @@ class DatabaseSessionImpl implements DatabaseSession {
         if (res.rows.length === 0) break;
 
         for (let rIdx = 0; rIdx < res.rows.length; rIdx++) {
-          const serialized = res.rows[rIdx]!.map((c) =>
-            serializeDriverCell(c, { src: 'query', cache: this.lazyStore }),
-          );
+          const serialized = res.rows[rIdx]!.map((c) => serializeExportCell(c));
           if (req.format === 'csv') {
             chunks.push(`${serialized.map(csvEscape).join(',')}\n`);
           } else {
@@ -1123,7 +1187,7 @@ class DatabaseSessionImpl implements DatabaseSession {
         }
       }
       this.caches.invalidateAll();
-      this.lazyStore.clear();
+      this.cellResolver.clear();
       this.undoStack.clear();
       const snapshot = this.getSnapshot();
       this.emitState();
@@ -1153,7 +1217,7 @@ class DatabaseSessionImpl implements DatabaseSession {
     this.watchSub = null;
     this.undoStack.clear();
     this.caches.invalidateAll();
-    this.lazyStore.clear();
+    this.cellResolver.clear();
     await this.driver.close();
     this.listeners.clear();
   }
@@ -1252,7 +1316,7 @@ class DatabaseSessionImpl implements DatabaseSession {
               const conflictRaw = batchRes.conflictCurrentRow;
               const latest =
                 conflictRaw && conflictRaw.rows[0]
-                  ? self.extractRowKeyAndCells(detail, conflictRaw.columns, conflictRaw.rows[0])
+                  ? self.parseSingleTableRow(detail, conflictRaw.columns, conflictRaw.rows[0])
                   : null;
               emitAudit(self.ports, self.config, self.source.label, 'row.update', compiledSql, compiledParams, 0, startedAt, 'conflict');
               return {
@@ -1272,9 +1336,14 @@ class DatabaseSessionImpl implements DatabaseSession {
             if (!freshRaw || !outcome.returningRows) {
               throw new Error('Updated row could not be re-fetched.');
             }
-            const parsedFresh = self.extractRowKeyAndCells(detail, outcome.returningRows.columns, freshRaw);
+            const parsedFresh = self.parseSingleTableRow(
+              detail,
+              outcome.returningRows.columns,
+              freshRaw,
+              afterKey,
+            );
             const updatedRow: EditableRow = {
-              key: (parsedFresh.key ?? key) as RowKey,
+              key: (parsedFresh.key ?? encodeRowKey(afterKey)) as RowKey,
               cells: parsedFresh.cells,
             };
 
@@ -1399,7 +1468,7 @@ class DatabaseSessionImpl implements DatabaseSession {
               const out = batchRes.outcomes[i]!;
               let parsed: { key: RowKey | null; cells: Record<string, CellValue> };
               if (out.returningRows && out.returningRows.rows[0]) {
-                parsed = self.extractRowKeyAndCells(detail, out.returningRows.columns, out.returningRows.rows[0]);
+                parsed = self.parseSingleTableRow(detail, out.returningRows.columns, out.returningRows.rows[0]);
               } else if (out.lastInsertRowId !== null && detail.editability.identityKind === 'rowid') {
                 const rowidKey = encodeRowKey({
                   schema: normalizeSchemaName(detail.ref),
@@ -1540,7 +1609,7 @@ class DatabaseSessionImpl implements DatabaseSession {
               const conflictRaw = batchRes.conflictCurrentRow;
               const latest =
                 conflictRaw && conflictRaw.rows[0]
-                  ? self.extractRowKeyAndCells(detail, conflictRaw.columns, conflictRaw.rows[0])
+                  ? self.parseSingleTableRow(detail, conflictRaw.columns, conflictRaw.rows[0])
                   : null;
               emitAudit(self.ports, self.config, self.source.label, 'row.delete', firstSql, [], 0, startedAt, 'conflict');
               return {
@@ -1636,21 +1705,24 @@ class DatabaseSessionImpl implements DatabaseSession {
           return self.runCancellable(opts, async (signal, requestId) => {
             const outcomes: StatementOutcome[] = [];
             for (const stmt of report.statements) {
+              const spillover = self.cellResolver.spilloverPolicy(
+                self.cellResolver.isStatementWrappable(stmt) ? 'query-wrappable' : 'query-ephemeral',
+              );
               const res = await self.driver.query(stmt.sql, [], {
                 requestId,
                 signal,
                 maxRows: maxRows + 1,
                 inlineLimits: DEFAULT_INLINE_LIMITS,
-                retainSpilloverBytes: 4 * 1024 * 1024,
+                retainSpilloverBytes: spillover.retainSpilloverBytes,
+                maxHashBytes: spillover.maxHashBytes,
               });
-              const truncated = res.rows.length > maxRows;
-              const sliced = truncated ? res.rows.slice(0, maxRows) : res.rows;
+              const serialized = self.serializeQueryOutcomeRows(stmt, res.columns, res.rows, maxRows);
               outcomes.push({
                 kind: 'rows',
                 statementIndex: stmt.index,
                 columns: res.columns,
-                rows: sliced.map((r) => r.map((c) => serializeDriverCell(c, { src: 'query', cache: self.lazyStore }))),
-                truncated,
+                rows: serialized.rows,
+                truncated: serialized.truncated,
                 elapsedMs: res.elapsedMs,
               });
             }
@@ -1725,14 +1797,24 @@ class DatabaseSessionImpl implements DatabaseSession {
             const outcomes: StatementOutcome[] = batchRes.outcomes.map((out, idx) => {
               const stmt = report.statements[idx]!;
               if (out.returningRows) {
-                const truncated = out.returningRows.rows.length > maxRows;
-                const sliced = truncated ? out.returningRows.rows.slice(0, maxRows) : out.returningRows.rows;
+                // Statements in this branch ran alongside write/DDL mutations; do not mark replayable.
+                const nonReplayStmt: ClassifiedStatement = {
+                  ...stmt,
+                  riskClass: 'write',
+                  leadingKeyword: 'MUTATION_RESULT',
+                };
+                const serialized = self.serializeQueryOutcomeRows(
+                  nonReplayStmt,
+                  out.returningRows.columns,
+                  out.returningRows.rows,
+                  maxRows,
+                );
                 return {
                   kind: 'rows',
                   statementIndex: idx,
                   columns: out.returningRows.columns,
-                  rows: sliced.map((r) => r.map((c) => serializeDriverCell(c, { src: 'query', cache: self.lazyStore }))),
-                  truncated,
+                  rows: serialized.rows,
+                  truncated: serialized.truncated,
                   elapsedMs: out.elapsedMs,
                 };
               }
@@ -1749,6 +1831,7 @@ class DatabaseSessionImpl implements DatabaseSession {
             if (report.hasDdl) {
               undoCleared = self.undoStack.clear();
               self.caches.invalidateAll();
+              self.cellResolver.clear();
             } else {
               self.caches.invalidateTableMutations();
             }
@@ -1897,11 +1980,7 @@ function buildMultiKeySelect(
     const parts: string[] = [];
     for (let i = 0; i < dk.columns.length; i++) {
       parts.push(`${dialect.quoteIdent(dk.columns[i]!)} = ?`);
-      const scalar = dk.values[i]!;
-      if (scalar.t === 'b') params.push(BigInt(scalar.v));
-      else if (scalar.t === 'n') params.push(scalar.v);
-      else if (scalar.t === 's') params.push(scalar.v);
-      else params.push(null);
+      params.push(keyScalarToDriverParam(dk.values[i]!));
     }
     predicates.push(`(${parts.join(' AND ')})`);
   }

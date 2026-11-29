@@ -19,8 +19,8 @@
 | R-13 | 멀티라인 `<input>` 개행 손실 및 가변 높이 가상 스크롤 오프셋 어긋남 | 높 | **상** | `resolveEditSurface`로 개행/장문/JSON 셀을 `CellInspector`(CodeMirror 6)로 자동 분기하고 `<= 500`행/페이지 prefix-sum(`Int32Array`) + 이진 탐색으로 가상 윈도우 일치 보장([11](./11-grid-ux-and-cell-editor.md)) |
 | R-14 | FTS5 섀도 테이블(`*_data`)·희소 `rowid`에서 `MAX(rowid)` 행 수 추정 폭증 | 중 | 중 | `LIMIT 10001` 바운디드 프로브 우선 실행 + `sqlite_stat1`/섀도/음수 폴백 차단으로 `estimateSqliteTableRows` 통합 |
 | R-15 | 수 MB `BLOB` 전체 로드 및 수십 MB Hex DOM 렌더링으로 Webview 프리징 | 높 | **상** | SQLite `SUBSTR`/`LENGTH` 4KB 바이트 범위 청크 조회 + 온디맨드 다운로드 + `<= 5 MB` 이미지 자동 미리보기([11](./11-grid-ux-and-cell-editor.md)) |
-| R-16 | 읽기 전용(`VIEW`/가상 테이블/`rowid` 가려짐)·`BLOB PK` `WITHOUT ROWID`·`>4MB` SQL 쿼리 `Cell Reference` 즉시 만료(`HANDLE_EXPIRED`) | 높 | **상** | *(승인 대기)* 읽기 전용 `rowAddressColumn` 분리 + 키 컬럼 스필 한정 + 3계층 `LazyCellResolver`(CTE 재조회 & 지문 검증)([12](./12-lazy-cell-handle-reliability.md), [ADR-0007](../docs/adr/0007-read-addressable-lazy-cell-handles.md)) |
-| R-17 | Windows CI·런타임에서 `file://` 드라이브 경로(`new URL().pathname`) 오파싱 및 워커 종료 직후 `EBUSY` 파일 잠금 | 높 | 중 | *(승인 대기)* `pathToFileURL`/`fileURLToPath` 일괄 전환([nodeWorkerDriverBase.ts](../src/drivers/sqlite/nodeWorkerDriverBase.ts#L53-L55) + 테스트 픽스처), 세션 `try/finally` 정리 및 `withTempDir` `rmSync` 재시도([07](./07-testing.md), [10](./10-dev-setup.md)) |
+| R-16 | 읽기 전용(`VIEW`/가상 테이블/`rowid` 가려짐)·`BLOB PK` `WITHOUT ROWID`·`>4MB` SQL 쿼리 `Cell Reference` 즉시 만료(`HANDLE_EXPIRED`) | 높 | **상** | 읽기 전용 `rowAddressColumn` 분리 + 키 컬럼 스필 한정 + 3계층 `LazyCellResolver`(CTE 재조회 & 지문 검증)([12](./12-lazy-cell-handle-reliability.md), [ADR-0007](../docs/adr/0007-read-addressable-lazy-cell-handles.md)) |
+| R-17 | Windows CI·런타임에서 `file://` 드라이브 경로(`new URL().pathname`) 오파싱 및 워커 종료 직후 `EBUSY` 파일 잠금 | 높 | 중 | `pathToFileURL`/`fileURLToPath` 일괄 전환([nodeWorkerDriverBase.ts](../src/drivers/sqlite/nodeWorkerDriverBase.ts#L53-L55) + 테스트 픽스처), 세션 `try/finally` 정리 및 `withTempDir` `rmSync` 재시도([07](./07-testing.md), [10](./10-dev-setup.md)) |
 
 ## 2. ADR 인덱스
 
@@ -34,7 +34,7 @@
 | [ADR-0004](../docs/adr/0004-read-only-default-snapshot-backup-and-host-modals.md) | 기본 읽기 전용, WAL 안전 Snapshot Backup, Host 네이티브 안전 확인 정책 | Accepted |
 | [ADR-0005](../docs/adr/0005-preact-webview-with-codemirror6.md) | Webview UI 스택: Preact + 직접 구현 가상 스크롤 + CodeMirror 6 (v1.1 개정) | Accepted |
 | [ADR-0006](../docs/adr/0006-variable-grid-layout-and-unified-cell-inspector.md) | 가변 그리드 레이아웃(Prefix-Sum 가상 스크롤)과 통합 셀 인스펙터(CodeMirror 6 재사용) | Accepted |
-| [ADR-0007](../docs/adr/0007-read-addressable-lazy-cell-handles.md) | 읽기 전용 행 주소 분리와 3계층 Cell Reference 해소(`LazyCellResolver`) | Proposed |
+| [ADR-0007](../docs/adr/0007-read-addressable-lazy-cell-handles.md) | 읽기 전용 행 주소 분리와 3계층 Cell Reference 해소(`LazyCellResolver`) | Accepted |
 
 ## 3. 확정 결정 기록 (Q1–Q19)
 
@@ -60,4 +60,4 @@
 | Q16 | 통합 셀 인스펙터 & 멀티라인 편집 | 기존 `CellDrawer`를 CodeMirror 6 재사용 `CellInspector`(우측/하단 도킹, 라이브 추적, JSON Pretty, `resolveEditSurface` 안전 분기)로 대체 | `04`, `05`, `11`, ADR-0006 |
 | Q17 | FTS5/희소 `rowid` 행 수 추정 | `LIMIT 10001` 바운디드 프로브 우선 실행 및 섀도 테이블·음수·희소 `MAX(rowid)` 생략을 `estimateSqliteTableRows`로 단일화 | `06`, `07`, `11` |
 | Q18 | 대용량 BLOB 청크 뷰어 & 이미지 미리보기 | SQLite `SUBSTR`/`LENGTH` 4KB 청크 페이징 + 온디맨드 전체 다운로드 + 매직 헤더 이미지(`<=5MB` 자동 / `>5MB` 수동) | `04`, `06`, `11`, ADR-0006 |
-| Q19 | 읽기 전용·특수 PK·대용량 SQL `Cell Reference` 해소 *(제안/승인 대기)* | `Row Key`와 `TableDetail.rowAddressColumn` 분리, 키 컬럼 스필(`retainSpilloverColumns`) + 3계층 `LazyCellResolver`(CTE 재조회 & 지문 검증) | `07`, `12`, ADR-0007 |
+| Q19 | 읽기 전용·특수 PK·대용량 SQL `Cell Reference` 해소 | `Row Key`와 `TableDetail.rowAddressColumn` 분리, 키 컬럼 스필(`retainSpilloverColumns`) + 3계층 `LazyCellResolver`(CTE 재조회 & 지문 검증) | `07`, `12`, ADR-0007 |

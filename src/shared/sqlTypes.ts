@@ -149,6 +149,8 @@ export interface TableDetail {
   readonly editability: TableEditability;
   readonly undoEligibility: UndoEligibility;
   readonly estimatedRows: number | null;
+  /** Read-only hidden row-address alias (`rowid`/`_rowid_`/`oid`/`ctid`) when relation is non-editable; never confers editability. */
+  readonly rowAddressColumn?: string;
 }
 
 /** JSON-safe input value accepted by SessionEditor writes and filters. */

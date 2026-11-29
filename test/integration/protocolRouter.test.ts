@@ -1,10 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import { openDatabaseSession } from '../../src/core/session';
 import { createNodeSqliteDriverFactory } from '../../src/drivers/sqlite/nodeSqliteDriver';
 import { routeProtocolMessage, type HostActionDelegate } from '../../src/host/protocolRouter';
-import type { RelationRef, TablePage } from '../../src/shared/sqlTypes';
+import type { CellValue, RelationRef, SqlScriptResult, TablePage } from '../../src/shared/sqlTypes';
 import {
   createBasicDb,
   createTestPorts,
@@ -55,7 +57,7 @@ describe('ProtocolRouter seam', () => {
       const delegate: HostActionDelegate = {
         async saveExportedFile(format, defaultBaseName, bytes) {
           exportedFiles.push({ format, bytes });
-          return `file://${dir}/${defaultBaseName}.${format}`;
+          return pathToFileURL(path.join(dir, `${defaultBaseName}.${format}`)).href;
         },
         async openBackupFolder() {
           backupFolderOpened = true;
@@ -207,6 +209,96 @@ describe('ProtocolRouter seam', () => {
       const closedRes = await routeProtocolMessage(session, { id: 19, type: 'schema.list' });
       expect(closedRes).toMatchObject({ id: 19, ok: false, error: { code: 'SESSION_CLOSED' } });
       expect(fs.existsSync(filePath)).toBe(true);
+    });
+  });
+
+  it('streams 4KB chunks from VIEWs and >4MB ad-hoc SQL results while rejecting tampered tokens', async () => {
+    await withTempDir(async (dir) => {
+      const dbPath = path.join(dir, 'router_views.db');
+      const db = new DatabaseSync(dbPath);
+      const blob5Mb = Buffer.alloc(5 * 1024 * 1024, 0x42);
+      const longText = 'Z'.repeat(5500);
+      db.exec(`
+        CREATE TABLE items (id INTEGER PRIMARY KEY, txt TEXT, raw BLOB);
+        CREATE VIEW v_items AS SELECT txt, raw FROM items;
+      `);
+      db.prepare('INSERT INTO items VALUES (1, ?, ?)').run(longText, blob5Mb);
+      db.close();
+
+      const { ports } = createTestPorts(dir);
+      const opened = await openDatabaseSession(fileSourceFromPath(dbPath), {
+        driverFactories: [createNodeSqliteDriverFactory(WORKER_PATH)],
+        ports,
+      });
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) return;
+      const session = opened.data;
+
+      try {
+        const viewPage = await routeProtocolMessage(session, {
+          id: 100,
+          type: 'table.page',
+          table: { schema: 'main', name: 'v_items' },
+          limit: 10,
+        });
+        expect(viewPage.ok).toBe(true);
+        if (!viewPage.ok) return;
+        const row = (viewPage.data as TablePage).rows[0]!;
+        const txtCell = row.cells.txt;
+        const blobCell = row.cells.raw;
+        if (txtCell && typeof txtCell === 'object' && '$t' in txtCell && txtCell.$t === 'text-truncated') {
+          const tRes = await routeProtocolMessage(session, { id: 101, type: 'cell.get', handle: txtCell.handle });
+          expect(tRes.ok && (tRes.data as { text: string }).text === longText).toBe(true);
+        }
+        if (blobCell && typeof blobCell === 'object' && '$t' in blobCell && blobCell.$t === 'blob') {
+          const bRes = await routeProtocolMessage(session, {
+            id: 102,
+            type: 'blob.get',
+            ref: blobCell.ref,
+            offset: 4_194_304,
+            length: 4096,
+          });
+          expect(bRes.ok).toBe(true);
+          if (bRes.ok) {
+            const payload = bRes.data as { bytesBase64: string; totalBytes: number };
+            expect(payload.totalBytes).toBe(blob5Mb.byteLength);
+            expect(Buffer.from(payload.bytesBase64, 'base64').byteLength).toBe(4096);
+          }
+        }
+
+        const sqlRes = await routeProtocolMessage(session, {
+          id: 103,
+          type: 'sql.run',
+          sql: 'SELECT id, raw FROM items',
+        });
+        expect(sqlRes.ok).toBe(true);
+        if (sqlRes.ok) {
+          const scriptRes = sqlRes.data as SqlScriptResult;
+          const stmt0 = scriptRes.statements[0];
+          const cell = stmt0?.kind === 'rows' ? stmt0.rows[0]?.[1] : undefined;
+          if (cell && typeof cell === 'object' && '$t' in cell && cell.$t === 'blob') {
+            const bRes = await routeProtocolMessage(session, {
+              id: 104,
+              type: 'blob.get',
+              ref: cell.ref,
+              offset: 4096,
+              length: 4096,
+            });
+            expect(bRes.ok).toBe(true);
+          }
+        }
+
+        const tampered = await routeProtocolMessage(session, {
+          id: 105,
+          type: 'blob.get',
+          ref: 'not-a-valid-token' as never,
+          offset: 0,
+          length: 64,
+        });
+        expect(tampered).toMatchObject({ id: 105, ok: false, error: { code: 'INVALID_REQUEST' } });
+      } finally {
+        await session.close();
+      }
     });
   });
 });

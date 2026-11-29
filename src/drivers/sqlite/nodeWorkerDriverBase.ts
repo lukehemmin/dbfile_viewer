@@ -5,6 +5,7 @@
  */
 
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import type {
   Capabilities,
@@ -51,7 +52,7 @@ export function resolveSqliteFilePath(source: DatabaseSource): string {
   }
   if (source.fsPath) return source.fsPath;
   if (source.uri.startsWith('file://')) {
-    return decodeURIComponent(new URL(source.uri).pathname);
+    return fileURLToPath(source.uri);
   }
   throw new Error('Local filesystem path is unavailable for this URI.');
 }
@@ -286,6 +287,8 @@ export class NodeWorkerSqliteDriver implements DatabaseDriver {
         maxRows: opts.maxRows,
         inlineLimits: opts.inlineLimits,
         retainSpilloverBytes: opts.retainSpilloverBytes,
+        retainSpilloverColumns: opts.retainSpilloverColumns,
+        maxHashBytes: opts.maxHashBytes,
       },
       opts.signal,
       opts.requestId,

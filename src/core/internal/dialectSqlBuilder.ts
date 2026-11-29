@@ -20,10 +20,11 @@ import { base64ToBytes, base64UrlToUtf8, utf8ToBase64Url } from './portableEncod
 import {
   type DecodedRowKey,
   keyScalarToDriverParam,
+  resolveReadAddressColumn,
 } from './rowIdentity';
 import {
   cellInputToDriverParam,
-  decodeRefPayload,
+  extractCellFingerprint,
   isTruncatedRefExpected,
 } from './resultSerializer';
 
@@ -212,11 +213,22 @@ function decodePageCursor(cursor: PageCursor): { readonly offset: number; readon
 export interface CompiledPageQuery {
   readonly sql: string;
   readonly params: readonly DriverParam[];
+  readonly baseSql: string;
+  readonly baseParams: readonly DriverParam[];
   readonly limit: number;
   readonly offset: number;
   readonly strategy: 'offset' | 'keyset';
   readonly keyCols: readonly string[];
   readonly seekPivotSql?: CompiledSql;
+}
+
+function buildPageSelectList(dialect: SqlDialectSpec, detail: TableDetail): string {
+  const readAddrCol = resolveReadAddressColumn(detail);
+  const selectCols = [
+    ...(readAddrCol ? [`${dialect.quoteIdent(readAddrCol)} AS "__dbv_rowid"`] : []),
+    ...detail.columns.map((c) => dialect.quoteIdent(c.name)),
+  ];
+  return selectCols.length > 0 ? selectCols.join(', ') : '*';
 }
 
 export function compilePageQuery(
@@ -231,13 +243,7 @@ export function compilePageQuery(
   const offset = Math.max(0, query?.offset ?? 0);
 
   const keyCols = detail.editability.editable ? detail.editability.keyColumns : [];
-  const selectCols = [
-    ...(detail.editability.editable && detail.editability.identityKind === 'rowid'
-      ? [`${dialect.quoteIdent('rowid')} AS "__dbv_rowid"`]
-      : []),
-    ...detail.columns.map((c) => dialect.quoteIdent(c.name)),
-  ];
-  const selectList = selectCols.length > 0 ? selectCols.join(', ') : '*';
+  const selectList = buildPageSelectList(dialect, detail);
   const relSql = dialect.formatRelation(detail.ref);
 
   const where = buildWhereClause(dialect, detail, query?.filters, 1);
@@ -256,6 +262,8 @@ export function compilePageQuery(
     }
   }
   const orderClause = orderParts.length > 0 ? `ORDER BY ${orderParts.join(', ')}` : '';
+  const baseSql = `SELECT ${selectList} FROM ${relSql} ${where.clause} ${orderClause}`;
+  const baseParams = where.params;
 
   // Keyset pagination when single/composite key exists and either cursor is provided or offset > 50,000 without custom sort
   const decodedCursor = query?.cursor ? decodePageCursor(query.cursor) : null;
@@ -279,6 +287,8 @@ export function compilePageQuery(
     return {
       sql: `SELECT ${selectList} FROM ${relSql} ${combinedWhere} ${orderClause} LIMIT ${dialect.placeholder(params.length)}`,
       params,
+      baseSql,
+      baseParams,
       limit,
       offset: decodedCursor.offset,
       strategy: 'keyset',
@@ -297,6 +307,8 @@ export function compilePageQuery(
     return {
       sql: `SELECT ${selectList} FROM ${relSql}`, // Completed by session after pivot lookup
       params: where.params,
+      baseSql,
+      baseParams,
       limit,
       offset,
       strategy: 'keyset',
@@ -307,8 +319,10 @@ export function compilePageQuery(
 
   const params = [...where.params, limit + 1, offset];
   return {
-    sql: `SELECT ${selectList} FROM ${relSql} ${where.clause} ${orderClause} LIMIT ${dialect.placeholder(where.params.length + 1)} OFFSET ${dialect.placeholder(where.params.length + 2)}`,
+    sql: `${baseSql} LIMIT ${dialect.placeholder(where.params.length + 1)} OFFSET ${dialect.placeholder(where.params.length + 2)}`,
     params,
+    baseSql,
+    baseParams,
     limit,
     offset,
     strategy: 'offset',
@@ -324,12 +338,7 @@ export function buildKeysetFromPivotSql(
   pivotValues: readonly DriverParam[],
   limit: number,
 ): CompiledSql {
-  const selectCols = [
-    ...(detail.editability.editable && detail.editability.identityKind === 'rowid'
-      ? [`${dialect.quoteIdent('rowid')} AS "__dbv_rowid"`]
-      : []),
-    ...detail.columns.map((c) => dialect.quoteIdent(c.name)),
-  ];
+  const selectList = buildPageSelectList(dialect, detail);
   const where = buildWhereClause(dialect, detail, filters, 1);
   const keyTuple =
     keyCols.length === 1
@@ -344,7 +353,7 @@ export function buildKeysetFromPivotSql(
     : `WHERE ${keyTuple} > ${phTuple}`;
   const orderClause = `ORDER BY ${keyCols.map((k) => `${dialect.quoteIdent(k)} ASC`).join(', ')}`;
   return {
-    sql: `SELECT ${selectCols.join(', ')} FROM ${dialect.formatRelation(detail.ref)} ${combinedWhere} ${orderClause} LIMIT ?`,
+    sql: `SELECT ${selectList} FROM ${dialect.formatRelation(detail.ref)} ${combinedWhere} ${orderClause} LIMIT ?`,
     params: [...where.params, ...pivotValues, limit + 1],
   };
 }
@@ -372,7 +381,9 @@ export function buildKeyPredicate(
   for (let i = 0; i < decodedKey.columns.length; i++) {
     const colName = decodedKey.columns[i]!;
     const scalar = decodedKey.values[i]!;
-    if (colName !== 'rowid') {
+    const isTrustedRowAlias =
+      colName === 'rowid' || (detail.rowAddressColumn !== undefined && colName === detail.rowAddressColumn);
+    if (!isTrustedRowAlias) {
       validateColumn(detail, colName);
     }
     clauses.push(`${dialect.quoteIdent(colName)} = ${dialect.placeholder(paramStart + i)}`);
@@ -386,22 +397,136 @@ export function compileSelectRowByKey(
   detail: TableDetail,
   decodedKey: DecodedRowKey,
 ): CompiledSql {
-  const selectCols = [
-    ...(detail.editability.editable && detail.editability.identityKind === 'rowid'
-      ? [`${dialect.quoteIdent('rowid')} AS "__dbv_rowid"`]
-      : []),
-    ...detail.columns.map((c) => dialect.quoteIdent(c.name)),
-  ];
+  const selectList = buildPageSelectList(dialect, detail);
   const keyWhere = buildKeyPredicate(dialect, decodedKey, detail);
   return {
-    sql: `SELECT ${selectCols.join(', ')} FROM ${dialect.formatRelation(detail.ref)} WHERE ${keyWhere.sql}`,
+    sql: `SELECT ${selectList} FROM ${dialect.formatRelation(detail.ref)} WHERE ${keyWhere.sql}`,
+    params: keyWhere.params,
+  };
+}
+
+function validateNonNegSafeInt(value: number, label: string): number {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`INVALID_ARGUMENT:Invalid ${label}: ${String(value)}`);
+  }
+  return value;
+}
+
+export interface TailSliceSpec {
+  readonly start1Based: number;
+  readonly len: number;
+}
+
+export interface WrappedQueryDesc {
+  readonly sql: string;
+  readonly params: readonly DriverParam[];
+  readonly columnCount: number;
+}
+
+function sliceSqlExpr(dialect: SqlDialectSpec, colExpr: string, start1Based: number, len?: number): string {
+  const s = validateNonNegSafeInt(start1Based, 'sliceStart');
+  if (len !== undefined) {
+    const l = validateNonNegSafeInt(len, 'sliceLen');
+    if (dialect.id === 'postgres') return `SUBSTRING(${colExpr} FROM ${s} FOR ${l})`;
+    if (dialect.id === 'mysql') return `SUBSTRING(${colExpr}, ${s}, ${l})`;
+    return `SUBSTR(${colExpr}, ${s}, ${l})`;
+  }
+  if (dialect.id === 'postgres') return `SUBSTRING(${colExpr} FROM ${s})`;
+  if (dialect.id === 'mysql') return `SUBSTRING(${colExpr}, ${s})`;
+  return `SUBSTR(${colExpr}, ${s})`;
+}
+
+function buildCellTextProjections(dialect: SqlDialectSpec, qCol: string): string {
+  if (dialect.id === 'sqlite') {
+    return `${qCol} AS "__dbv_val", LENGTH(CAST(${qCol} AS BLOB)) AS "__dbv_len", typeof(${qCol}) AS "__dbv_type"`;
+  }
+  return `${qCol} AS "__dbv_val", OCTET_LENGTH(${qCol}) AS "__dbv_len"`;
+}
+
+function buildBlobSliceProjections(
+  dialect: SqlDialectSpec,
+  qCol: string,
+  offset: number,
+  length?: number,
+  headBytesLen = 32,
+  tail?: TailSliceSpec,
+): string {
+  const safeOffset = validateNonNegSafeInt(offset, 'offset');
+  const safeLen = length !== undefined ? validateNonNegSafeInt(length, 'length') : undefined;
+  const safeHead = validateNonNegSafeInt(headBytesLen, 'headBytesLen');
+
+  const lenExpr = dialect.id === 'mysql' ? `OCTET_LENGTH(${qCol})` : `LENGTH(${qCol})`;
+  const chunkExpr =
+    safeLen !== undefined
+      ? sliceSqlExpr(dialect, qCol, safeOffset + 1, safeLen)
+      : safeOffset > 0
+        ? sliceSqlExpr(dialect, qCol, safeOffset + 1)
+        : qCol;
+  const headExpr = sliceSqlExpr(dialect, qCol, 1, Math.max(1, safeHead));
+
+  const parts = [
+    `${chunkExpr} AS ${dialect.quoteIdent('__dbv_chunk')}`,
+    `${lenExpr} AS ${dialect.quoteIdent('__dbv_len')}`,
+    `${headExpr} AS ${dialect.quoteIdent('__dbv_head')}`,
+  ];
+  if (tail && tail.len > 0) {
+    parts.push(`${sliceSqlExpr(dialect, qCol, tail.start1Based, tail.len)} AS ${dialect.quoteIdent('__dbv_tail')}`);
+  }
+  if (dialect.id === 'sqlite') {
+    parts.push(`typeof(${qCol}) AS ${dialect.quoteIdent('__dbv_type')}`);
+  }
+  return parts.join(', ');
+}
+
+function wrapWithPositionalCte(
+  dialect: SqlDialectSpec,
+  desc: WrappedQueryDesc,
+  colIndex: number,
+  rowOffset: number,
+  buildSelectListFn: (qCol: string) => string,
+): CompiledSql {
+  const colCount = validateNonNegSafeInt(desc.columnCount, 'columnCount');
+  if (colCount < 1) {
+    throw new Error('INVALID_ARGUMENT:Cannot wrap zero-column query result');
+  }
+  const safeColIdx = validateNonNegSafeInt(colIndex, 'colIndex');
+  if (safeColIdx >= colCount) {
+    throw new Error(`INVALID_ARGUMENT:colIndex ${safeColIdx} out of bounds (${colCount})`);
+  }
+  const safeOffset = validateNonNegSafeInt(rowOffset, 'rowOffset');
+
+  const cleanSql = desc.sql.trim().replace(/;+\s*$/, '').trimEnd();
+  const colList = Array.from({ length: colCount }, (_, i) => dialect.quoteIdent(`__dbv_c${i}`)).join(', ');
+  const qTarget = dialect.quoteIdent(`__dbv_c${safeColIdx}`);
+  const projections = buildSelectListFn(qTarget);
+
+  return {
+    sql: `WITH ${dialect.quoteIdent('__dbv_src')} (${colList}) AS (\n${cleanSql}\n)\nSELECT ${projections}\nFROM ${dialect.quoteIdent('__dbv_src')}\nLIMIT 1 OFFSET ${safeOffset}`,
+    params: desc.params,
+  };
+}
+
+/**
+ * Selects only the target TEXT column (plus UTF-8 byte length and runtime type) by key/row address,
+ * avoiding fetching unrelated large sibling BLOB columns on the same row.
+ */
+export function compileSelectCellByKey(
+  dialect: SqlDialectSpec,
+  detail: TableDetail,
+  decodedKey: DecodedRowKey,
+  column: string,
+): CompiledSql {
+  const col = validateColumn(detail, column);
+  const qCol = dialect.quoteIdent(col.name);
+  const keyWhere = buildKeyPredicate(dialect, decodedKey, detail, 1);
+  return {
+    sql: `SELECT ${buildCellTextProjections(dialect, qCol)} FROM ${dialect.formatRelation(detail.ref)} WHERE ${keyWhere.sql}`,
     params: keyWhere.params,
   };
 }
 
 /**
- * Selects a byte-range slice of a BLOB cell together with total byte length so
- * multi-megabyte BLOBs can be inspected chunk-by-chunk without loading full rows.
+ * Selects a byte-range slice of a BLOB cell (plus total length, head/tail fingerprint, and type) by key/row address.
  */
 export function compileSelectBlobSliceByKey(
   dialect: SqlDialectSpec,
@@ -410,52 +535,49 @@ export function compileSelectBlobSliceByKey(
   column: string,
   offset: number,
   length?: number,
+  headBytesLen = 32,
+  tail?: TailSliceSpec,
 ): CompiledSql {
   const col = validateColumn(detail, column);
   const qCol = dialect.quoteIdent(col.name);
-  const safeOffset = Number.isSafeInteger(offset) && offset >= 0 ? offset : 0;
-  const safeLength =
-    length !== undefined && Number.isSafeInteger(length) && length >= 0 ? length : undefined;
-  const qChunkAlias = dialect.quoteIdent('__dbv_chunk');
-  const qLenAlias = dialect.quoteIdent('__dbv_len');
-  const lenExpr = dialect.id === 'mysql' ? `OCTET_LENGTH(${qCol})` : `LENGTH(${qCol})`;
-
-  if (safeLength !== undefined) {
-    const p1 = dialect.placeholder(1);
-    const p2 = dialect.placeholder(2);
-    const keyWhere = buildKeyPredicate(dialect, decodedKey, detail, 3);
-    const sliceExpr =
-      dialect.id === 'postgres'
-        ? `SUBSTRING(${qCol} FROM ${p1} FOR ${p2})`
-        : dialect.id === 'mysql'
-          ? `SUBSTRING(${qCol}, ${p1}, ${p2})`
-          : `SUBSTR(${qCol}, ${p1}, ${p2})`;
-    return {
-      sql: `SELECT ${sliceExpr} AS ${qChunkAlias}, ${lenExpr} AS ${qLenAlias} FROM ${dialect.formatRelation(detail.ref)} WHERE ${keyWhere.sql}`,
-      params: [BigInt(safeOffset + 1), BigInt(safeLength), ...keyWhere.params],
-    };
-  }
-
-  if (safeOffset > 0) {
-    const p1 = dialect.placeholder(1);
-    const keyWhere = buildKeyPredicate(dialect, decodedKey, detail, 2);
-    const sliceExpr =
-      dialect.id === 'postgres'
-        ? `SUBSTRING(${qCol} FROM ${p1})`
-        : dialect.id === 'mysql'
-          ? `SUBSTRING(${qCol}, ${p1})`
-          : `SUBSTR(${qCol}, ${p1})`;
-    return {
-      sql: `SELECT ${sliceExpr} AS ${qChunkAlias}, ${lenExpr} AS ${qLenAlias} FROM ${dialect.formatRelation(detail.ref)} WHERE ${keyWhere.sql}`,
-      params: [BigInt(safeOffset + 1), ...keyWhere.params],
-    };
-  }
-
   const keyWhere = buildKeyPredicate(dialect, decodedKey, detail, 1);
+  const projections = buildBlobSliceProjections(dialect, qCol, offset, length, headBytesLen, tail);
   return {
-    sql: `SELECT ${qCol} AS ${qChunkAlias}, ${lenExpr} AS ${qLenAlias} FROM ${dialect.formatRelation(detail.ref)} WHERE ${keyWhere.sql}`,
+    sql: `SELECT ${projections} FROM ${dialect.formatRelation(detail.ref)} WHERE ${keyWhere.sql}`,
     params: keyWhere.params,
   };
+}
+
+/**
+ * Wraps a validated read-only query in a positional-alias CTE to re-read a single TEXT cell at rowOffset/colIndex.
+ */
+export function compileSelectCellFromQuery(
+  dialect: SqlDialectSpec,
+  desc: WrappedQueryDesc,
+  rowOffset: number,
+  colIndex: number,
+): CompiledSql {
+  return wrapWithPositionalCte(dialect, desc, colIndex, rowOffset, (qCol) =>
+    buildCellTextProjections(dialect, qCol),
+  );
+}
+
+/**
+ * Wraps a validated read-only query in a positional-alias CTE to read a BLOB byte slice + fingerprint at rowOffset/colIndex.
+ */
+export function compileSelectBlobSliceFromQuery(
+  dialect: SqlDialectSpec,
+  desc: WrappedQueryDesc,
+  rowOffset: number,
+  colIndex: number,
+  offset: number,
+  length?: number,
+  headBytesLen = 32,
+  tail?: TailSliceSpec,
+): CompiledSql {
+  return wrapWithPositionalCte(dialect, desc, colIndex, rowOffset, (qCol) =>
+    buildBlobSliceProjections(dialect, qCol, offset, length, headBytesLen, tail),
+  );
 }
 
 export function compileOptimisticColumnPredicate(
@@ -467,21 +589,33 @@ export function compileOptimisticColumnPredicate(
 
   if (isTruncatedRefExpected(expected)) {
     const token = expected.$t === 'text-truncated' ? expected.handle : expected.ref;
-    const decoded = decodeRefPayload(token);
-    if (!decoded) {
+    const fp = extractCellFingerprint(token);
+    if (!fp) {
       throw new Error('INVALID_ARGUMENT:Malformed handle or blob ref in expected value');
     }
-    const headBytes = base64ToBytes(decoded.headBase64);
-    if (decoded.kind === 'text') {
+    const headBytes = base64ToBytes(fp.headBase64);
+    if (fp.kind === 'text') {
+      if (fp.totalBytes === 0) {
+        return {
+          clause: `typeof(${qCol}) = 'text' AND LENGTH(CAST(${qCol} AS BLOB)) = 0`,
+          params: [],
+        };
+      }
       // Atomic byte-length + prefix check inside SQLite UPDATE WHERE clause
       return {
         clause: `LENGTH(CAST(${qCol} AS BLOB)) = ? AND SUBSTR(CAST(${qCol} AS BLOB), 1, ?) IS ?`,
-        params: [BigInt(decoded.totalBytes), BigInt(headBytes.byteLength), headBytes],
+        params: [BigInt(fp.totalBytes), BigInt(headBytes.byteLength), headBytes],
+      };
+    }
+    if (fp.totalBytes === 0) {
+      return {
+        clause: `typeof(${qCol}) = 'blob' AND LENGTH(${qCol}) = 0`,
+        params: [],
       };
     }
     return {
       clause: `typeof(${qCol}) = 'blob' AND LENGTH(${qCol}) = ? AND SUBSTR(${qCol}, 1, ?) IS ?`,
-      params: [BigInt(decoded.totalBytes), BigInt(headBytes.byteLength), headBytes],
+      params: [BigInt(fp.totalBytes), BigInt(headBytes.byteLength), headBytes],
     };
   }
 
