@@ -22,3 +22,7 @@ Status: accepted
 
 - 상태 기반 선언적 렌더링으로 UI 버그와 테스트 난이도가 낮아지고, 2차 원격 DB 카탈로그 트리·연결 상태 UI 확장이 수월하다.
 - Webview 번들은 `esbuild`의 `jsx: 'automatic'`, `jsxImportSource: 'preact'` 설정만 추가하면 별도 로더 없이 단일 IIFE로 빌드된다.
+
+## Amendment (v1.1)
+
+- 2항의 "고정 행 높이(24px)"와 3항의 "CodeMirror 6 적용 범위(SQL 쿼리 탭)"는 v1.1 실사용 피드백에 따라 [ADR-0006](./0006-variable-grid-layout-and-unified-cell-inspector.md)으로 확장되었다. `GridLayoutModel` 기반 가변 열 너비·가변 행 높이(prefix-sum 가상 스크롤)와 `CellInspector` 멀티라인 셀 편집기에서도 CodeMirror 6을 재사용한다.

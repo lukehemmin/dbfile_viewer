@@ -46,6 +46,15 @@
 | 작업 | 아이콘 / README(스크린샷·GIF) / CHANGELOG / 듀얼 엔트리(`node` + `web` + `webview` + `wasm`) 단일 VSIX 패키징(< 6MB) / 데스크톱 3 OS + `vscode.dev` 수동 QA / (선택) Marketplace 게시 |
 | 완료 조건 | 깨끗한 VS Code와 `vscode.dev` 사이드로드에서 전체 DoD 통과 |
 
+## M6. 그리드 UX · 통합 셀 편집기 & FTS5 추정 보정 (v1.1) — 3~4일
+
+| 항목 | 내용 |
+|---|---|
+| 목표 | 실사용 피드백(`memory.db`) 해소: 열·행 크기 조절, 말줄임·호버 프리뷰, 멀티라인 안전 편집기, FTS5 행 수 추정 보정 |
+| 작업 | `estimateSqliteTableRows` 통합 버그 수정 / `GridLayoutModel`(열 드래그·CJK Auto-fit·`Compact`/`Normal`/`Wrap`·개별 행 리사이즈·prefix-sum 가상 스크롤) / `cellValueFormat` & `resolveEditSurface` / 통합 `CellInspector`(CodeMirror 6 멀티라인 편집·JSON Pretty·Word Wrap·우측/하단 도킹·라이브 추적·`dirty` 전환 보호) / 사이드바 리사이저 / Seam `5a~5c` 및 FTS5 회귀 TDD 테스트 |
+| 산출물 | [11-grid-ux-and-cell-editor.md](./11-grid-ux-and-cell-editor.md), [ADR-0006](../docs/adr/0006-variable-grid-layout-and-unified-cell-inspector.md) |
+| 완료 조건 | 긴 문자열 말줄임·호버/드래그 조회, 열·행 리사이즈, 개행 손실 없는 멀티라인 편집 및 `>4KB` 낙관적 동시성 저장, FTS5 `*_data` 실제 행 수 표시, `scripts/build-all.sh` 클린 통과 및 VSIX 재검증 |
+
 ## 전체 일정 요약
 
 ```
@@ -55,8 +64,9 @@ M2         ▓▓▓    2~3d
 M3            ▓▓▓▓▓  4~5d
 M4                 ▓▓▓▓▓ 4~5d
 M5                      ▓▓ 1~2d
-                          ──────
-                          약 18~23 작업일
+M6                        ▓▓▓▓ 3~4d
+                          ─────────
+                          약 21~27 작업일
 ```
 
 ## 우선순위 조정 규칙

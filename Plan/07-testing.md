@@ -14,7 +14,7 @@
 | **2** | **`DatabaseDriver` 공유 계약 스위트** | Vitest (`NodeSqliteDriver`, `NodeWasmSqliteDriver`, `WebWasmSqliteDriver` + `InMemoryFilePort`) | 3종 어댑터 간 `BigInt` 정밀도(`node:sqlite` 정수 `BigInt` 바인딩 포함), `NaN`/`Infinity`, 1MB BLOB/4KB TEXT 절단, WAL 지원 vs 폴백 판별, `PRAGMA foreign_keys = ON` 일관성, `executeBatch` 롤백, 워커 재시작 취소, 백업 | 실제 `vscode.workspace.fs` 원격 가상 FS 네트워크 지연 |
 | **3** | **`SqlGuard` 분류기** | Vitest (순수 함수) | 주석(`--`, `/* */`)·문자열 리터럴·식별자 따옴표 우회 시도, 다중 문장 최대 위험 등급, CTE 내 DML, `WHERE` 없는 DML/DDL·`ATTACH`·`writable_schema` 차단 | 실제 DB 스키마의 행 수 정확도(`DatabaseSession`에서 검증) |
 | **4** | **`ProtocolRouter` & 직렬화 경계** | Vitest | 비신뢰 JSON 입력 검증(`INVALID_REQUEST`), 모든 요청의 응답 보장(타임아웃/취소 포함), 500행·4KB TEXT·BLOB `ref` 상한 강제, `SessionEditor` 게이트 | Webview iframe 실제 `postMessage` 직렬화 |
-| **5** | **Webview Preact (`jsdom`) + 최소 E2E** | Vitest+`jsdom` / `@vscode/test-electron` / `@vscode/test-web` | 그리드 상태 전이(정렬·필터·편집·키보드·ARIA), 데스크톱/웹 확장 활성화 및 `CustomReadonlyEditorProvider` 파일 열기 스모크 | 세밀한 픽셀 레이아웃(수동 QA로 확인) |
+| **5** | **Webview Preact (`jsdom`) + 레이아웃/인스펙터 순수 Seam (`5a~5c`) + 최소 E2E** | Vitest+`jsdom` / `@vscode/test-electron` / `@vscode/test-web` | 그리드 상태 전이(정렬·필터·편집·키보드·ARIA), `GridLayoutModel` 가변 열·행, `CellInspector` 멀티라인 편집·초안 보호([11-grid-ux-and-cell-editor.md](./11-grid-ux-and-cell-editor.md)), 데스크톱/웹 확장 활성화 스모크 | 세밀한 픽셀 레이아웃(수동 QA로 확인) |
 
 ## 2. 결정론적 픽스처 (`test/fixtures/`)
 
@@ -55,6 +55,12 @@
 - [ ] 모든 `ProtocolRouter` 요청은 에러/타임아웃/취소 시에도 응답 정산(`CANCELLED`), UI 스피너 고착 없음
 - [ ] `WebWasmSqliteDriver`: 읽기 전용 `VirtualFilePort`(`isWritableFileSystem === false`)에서 `read-only` 강제
 - [ ] `WebWasmSqliteDriver`: 50MB 초과 시 경고 + 읽기 전용 안내, `sqlite3_deserialize`/`export` 왕복 정확
+
+### 그리드 UX, 통합 셀 편집기 및 추정 보정 (v1.1 — [11-grid-ux-and-cell-editor.md](./11-grid-ux-and-cell-editor.md))
+- [ ] `GridLayoutModel`: 열 드래그 클램핑, CJK 가중 Auto-fit, `Compact`/`Normal`/`Wrap` 행 높이, prefix-sum 이진 탐색 가상 윈도우
+- [ ] `resolveEditSurface` & `CellInspector`: 개행(`\n`)/장문(>80자)/JSON/`text-truncated` 더블클릭 시 단일행 `<input>` 대신 `CellInspector` 오픈 및 `>4KB` 로드 전 편집 잠금
+- [ ] `dirty` 상태 전환 가드 및 `hasPendingUnsentWork` (`CellInspector` 미저장 초안 포함 시 **External Change** 경고 배너)
+- [ ] SQLite FTS5 섀도 테이블(`*_data`)·희소 `rowid`에서 `estimateSqliteTableRows`가 과대 추정 없이 실제 행 수(또는 `null` 후 `COUNT(*)`) 반환
 
 ## 4. CI (GitHub Actions)
 

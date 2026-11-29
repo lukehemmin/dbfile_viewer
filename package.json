@@ -169,7 +169,9 @@
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "bench": "node ./scripts/bench.mjs",
-    "package": "vsce package --no-dependencies"
+    "package": "vsce package --no-dependencies",
+    "build:all": "bash ./scripts/build-all.sh",
+    "build:release": "bash ./scripts/build-all.sh --minify"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.4",

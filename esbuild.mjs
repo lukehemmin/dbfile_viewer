@@ -98,6 +98,8 @@ const configs = [
 ];
 
 async function run() {
+  await fs.rm(path.join(__dirname, 'out'), { recursive: true, force: true });
+
   if (isWatch) {
     const contexts = await Promise.all(configs.map((cfg) => esbuild.context(cfg)));
     await Promise.all(contexts.map((ctx) => ctx.watch()));

@@ -16,6 +16,8 @@
 | R-10 | `.db` 확장자를 SQLite 외 용도로 쓰는 파일과 충돌 | 중 | 낮 | `priority: "default"` 유지(`editorAssociations`로 해제 가능), 매직 헤더 검증 후 원인·경로 안내 |
 | R-11 | `node-sqlite3-wasm` 수동 `close()`/`finalize()` 누수 | 중 | 중 | 편의 메서드(`all`/`get`/`run`) 위주 사용 + `try/finally` 문장 해제 + 워커 종료 시 메모리 완전 회수 |
 | R-12 | 2차 원격 DB(MySQL/Postgres) 확장 시 방언·성능 차이 | 중 | 중 | 1차에서 `DatabaseSession`/`DriverFacets`/`DialectSqlBuilder` seam을 분리해 2차 변경을 드라이버·방언 테이블로 국소화 |
+| R-13 | 멀티라인 `<input>` 개행 손실 및 가변 높이 가상 스크롤 오프셋 어긋남 | 높 | **상** | `resolveEditSurface`로 개행/장문/JSON 셀을 `CellInspector`(CodeMirror 6)로 자동 분기하고 `<= 500`행/페이지 prefix-sum(`Int32Array`) + 이진 탐색으로 가상 윈도우 일치 보장([11](./11-grid-ux-and-cell-editor.md)) |
+| R-14 | FTS5 섀도 테이블(`*_data`)·희소 `rowid`에서 `MAX(rowid)` 행 수 추정 폭증 | 중 | 중 | `LIMIT 10001` 바운디드 프로브 우선 실행 + `sqlite_stat1`/섀도 테이블 폴백 차단으로 `estimateSqliteTableRows` 통합 |
 
 ## 2. ADR 인덱스
 
@@ -27,11 +29,12 @@
 | [ADR-0002](../docs/adr/0002-custom-readonly-editor-and-immediate-commit.md) | `CustomReadonlyEditorProvider` 기반 즉시 커밋 모델 (1차) | Accepted |
 | [ADR-0003](../docs/adr/0003-db-agnostic-session-and-faceted-driver-seams.md) | DB 중립 `DatabaseSession`과 Facet 기반 Driver Seam 설계 | Accepted |
 | [ADR-0004](../docs/adr/0004-read-only-default-snapshot-backup-and-host-modals.md) | 기본 읽기 전용, WAL 안전 Snapshot Backup, Host 네이티브 안전 확인 정책 | Accepted |
-| [ADR-0005](../docs/adr/0005-preact-webview-with-codemirror6.md) | Webview UI 스택: Preact + 직접 구현 가상 스크롤 + CodeMirror 6 | Accepted |
+| [ADR-0005](../docs/adr/0005-preact-webview-with-codemirror6.md) | Webview UI 스택: Preact + 직접 구현 가상 스크롤 + CodeMirror 6 (v1.1 개정) | Accepted |
+| [ADR-0006](../docs/adr/0006-variable-grid-layout-and-unified-cell-inspector.md) | 가변 그리드 레이아웃(Prefix-Sum 가상 스크롤)과 통합 셀 인스펙터(CodeMirror 6 재사용) | Accepted |
 
-## 3. 확정 결정 기록 (Q1–Q14)
+## 3. 확정 결정 기록 (Q1–Q17)
 
-인터뷰 및 1차 출처 리서치를 통해 미결 질문이 모두 확정되었다.
+인터뷰, 1차 출처 리서치 및 v1 실사용 피드백을 통해 확정된 결정이다.
 
 | # | 주제 | 확정 결정 | 반영 문서 |
 |---|---|---|---|
@@ -49,3 +52,6 @@
 | Q12 | 대용량 백업 & 위험 확인 UI | `>100MB`는 `백업/건너뛰기/취소` 3지선다; 모든 위험 확인은 Host VS Code 네이티브 모달로 통일 | `02`, `04`, `05` |
 | Q13 | 프로토콜·필터·외부 변경 배너 | `schema.detail`/`cell.get`/`export.data`/`edit.undo`/`backup.openFolder` 추가, `>=`/`<=`·`AND`·대소문자 무시, 즉시 커밋 기준 배너 | `01`, `02`, `04`, `05` |
 | Q14 | Design It Twice & TDD Seam | `DatabaseSession`·`DriverFacets` 하이브리드 채택; 5대 공개 Seam 계약 및 수직 슬라이스 TDD 확정 | `02`, `07` |
+| Q15 | 열·행 크기 조절 & 가변 가상 스크롤 | `GridLayoutModel` prefix-sum(`<= 500`행/페이지) 기반 열 드래그·CJK 가중 Auto-fit·밀도(`Compact`/`Normal`/`Wrap`)·개별 행 높이 리사이즈 채택 | `04`, `06`, `11`, ADR-0006 |
+| Q16 | 통합 셀 인스펙터 & 멀티라인 편집 | 기존 `CellDrawer`를 CodeMirror 6 재사용 `CellInspector`(우측/하단 도킹, 라이브 추적, JSON Pretty, `resolveEditSurface` 안전 분기)로 대체 | `04`, `05`, `11`, ADR-0006 |
+| Q17 | FTS5/희소 `rowid` 행 수 추정 | `LIMIT 10001` 바운디드 프로브 우선 실행 및 섀도 테이블 `MAX(rowid)` 생략을 `estimateSqliteTableRows`로 단일화 | `06`, `07`, `11` |

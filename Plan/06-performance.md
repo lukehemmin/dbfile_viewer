@@ -20,11 +20,12 @@
 
 1. 세션 캐시에 유효한 값이 있으면 즉시 반환(`4,912행`, `exact: true`).
 2. 캐시가 없으면 드라이버의 `RowCountEstimatorFacet`(`sqlite_stat1` 또는 `SELECT MAX(rowid)`, v2 원격 DB는 `pg_class.reltuples`)으로 즉시 추정치(`~4,912행`, `exact: false`)를 반환하고, 백그라운드에서 중복 제거된 `COUNT(*)`를 계산해 `table.countReady` 이벤트로 갱신한다.
+   - *(v1.1 보정)* FTS5 섀도 테이블(`*_data` 등)의 비트패킹 `rowid` 왜곡을 막기 위해 바운디드 프로브(`LIMIT 10001`)를 먼저 수행해 1만 행 이하는 즉시 정확한 행 수를 반환하고, 초과 테이블에서만 `sqlite_stat1`/폴백 추정을 사용한다([11-grid-ux-and-cell-editor.md](./11-grid-ux-and-cell-editor.md)).
 3. `INSERT`/`DELETE` 실행 또는 외부 변경 감지 시 해당 테이블 행 수 캐시를 무효화한다.
 
 ## 3. 가상 스크롤 (Webview Preact)
 
-- 행 높이 **24px 고정** → `Math.floor(scrollTop / 24)`로 시작 인덱스를 `O(1)` 계산한다.
+- **v1 기본 / v1.1 가변 레이아웃**: 페이지당 `<= 500`행 불변식 위에서 v1의 24px 고정 계산을 v1.1 **`GridLayoutModel` prefix-sum(`rowOffsets`, `colOffsets`) + `O(log N)` 이진 탐색**으로 확장한다([ADR-0006](../docs/adr/0006-variable-grid-layout-and-unified-cell-inspector.md)). 행 밀도 프리셋(`Compact 24px` / `Normal 36px` / `Wrap`)과 열·행 드래그 리사이즈 중에도 계산 비용 `< 0.1ms`를 유지한다.
 - DOM에는 **화면 표시 영역 + 위아래 20행**만 유지한다(약 60~80행).
 - 컬럼이 30개를 넘으면 가로 가상화(보이는 컬럼 ±5)를 적용한다.
 - 셀 값은 Preact 텍스트 노드로만 렌더링하고 HTML 파싱(`dangerouslySetInnerHTML`)을 금지해 XSS와 레이아웃 재계산을 동시에 막는다.
@@ -32,7 +33,7 @@
 ## 4. 메시지 크기 상한
 
 - 단일 응답 최대 **500행**(`dbfile.maxRowsPerMessage` 상한 500 고정 클램핑).
-- 긴 `TEXT`는 **워커/드라이버 계층에서 먼저 4KB(UTF-8 기준)로 절단**해 `CellHandle`과 함께 전송한다. 전문은 셀 상세 Drawer에서 `cell.get`으로 요청한다.
+- 긴 `TEXT`는 **워커/드라이버 계층에서 먼저 4KB(UTF-8 기준)로 절단**해 `CellHandle`과 함께 전송한다. 전문 조회·편집은 통합 `CellInspector`에서 `cell.get`으로 요청한 뒤 활성화한다.
 - `BLOB`은 본문을 전송하지 않고 32바이트 hex 미리보기 + `BlobRef`만 전달한다. 다운로드/hex 전체 보기는 `blob.get`으로 요청한다.
 
 ## 5. Worker 격리 (M1부터 적용)

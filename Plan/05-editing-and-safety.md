@@ -45,7 +45,8 @@ UPDATE "users"
 
 - **`node:sqlite` 타입 보존 주의**: `node:sqlite`는 JS `number`를 `REAL`로 바인딩하므로, `rowid`·정수 PK·정수 비교 값(`expected`)은 반드시 JS `bigint`로 바인딩해 `INTEGER`와 정확히 일치시킨다([연구 노트](../docs/research/01-sqlite-engines-and-vscode-apis.md)).
 - **`changes === 0` 처리**: 즉시 트랜잭션을 롤백한 뒤 동일 배치 내에서 최신 행을 재조회해 `CONFLICT` + `currentRow`를 반환한다. Webview는 경고 토스트와 함께 최신 행을 즉시 렌더링한다.
-- **대형 값(4KB 초과 TEXT / BLOB) 낙관적 비교**: Webview로 전체 바이트를 왕복시키지 않기 위해, `CellHandle`/`BlobRef`에 콘텐츠 해시(SHA-256)를 포함시켜 Host 내부 트랜잭션에서 현재 DB 값 해시와 비교한다.
+- **대형 값(4KB 초과 TEXT / BLOB) 낙관적 비교**: Webview로 전체 바이트를 왕복시키지 않기 위해, `CellHandle`/`BlobRef`에 콘텐츠 해시/바이트 길이·접두 바이트 검증을 포함시켜 Host 내부 트랜잭션에서 현재 DB 값과 비교한다.
+- **멀티라인·4KB 초과 `CellInspector` 편집 보호**: 개행(`\n`/`\r`) 포함, 80자 초과, JSON, `text-truncated` 셀을 더블클릭하면 단일행 `<input>` 대신 CodeMirror 6 기반 통합 `CellInspector`로 자동 전환해 개행 손실을 막는다. `text-truncated` 셀은 `cell.get` 전문 로드 완료 후에만 편집을 활성화하며 커밋 시 원본 `CellValue`를 `expected`로 전달해 동일한 **Optimistic Conflict** 검증을 수행한다([11-grid-ux-and-cell-editor.md](./11-grid-ux-and-cell-editor.md)).
 
 ## 5. 트랜잭션 경계
 
@@ -100,7 +101,7 @@ UPDATE "users"
 
 - **하이브리드 감시**: `vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(dirUri, filename))` + `vscode.workspace.fs.stat(uri)` 기반 `mtime`/`size` 폴링(1초 간격, 500ms 디바운스). `vscode.dev`에서 `FileSystemObserver`가 무음일 때도 폴링이 누락을 보완한다.
 - **자체 쓰기 무시**: 우리 세션의 모든 쓰기 커밋을 `suppressDuring(...)` 펜스로 감싸 자기 변경으로 인한 허위 배너를 막는다.
-- **즉시 커밋 모델에 맞는 배너**: 파일 자체가 dirty 상태를 갖지 않으므로, 외부 변경 감지 시 일반 상태에서는 *"외부에서 파일이 변경되었습니다"* + `새로고침`만 표시하고, **미커밋 인라인 셀 편집 중이거나 미실행 SQL 초안이 있을 때만** *"지금 새로고침하면 작성 중인 입력이 사라집니다"* 경고를 표시한다(자동 새로고침 금지).
+- **즉시 커밋 모델에 맞는 배너**: 파일 자체가 dirty 상태를 갖지 않으므로, 외부 변경 감지 시 일반 상태에서는 *"외부에서 파일이 변경되었습니다"* + `새로고침`만 표시하고, **미커밋 인라인/인스펙터(`CellInspector`) 셀 편집 초안이나 미실행 SQL 초안(`hasPendingUnsentWork`)이 있을 때만** *"지금 새로고침하면 작성 중인 입력이 사라집니다"* 경고를 표시한다(자동 새로고침 금지).
 
 ## 10. 감사 로그 (`AuditSink`)
 
