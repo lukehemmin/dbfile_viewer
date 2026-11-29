@@ -5,11 +5,15 @@ Plan/**
 docs/**
 scripts/**
 bench/**
+coverage/**
 node_modules/**
 **/*.ts
 **/*.tsx
 **/*.map
 .vscode/**
+.github/**
+.gitignore
 esbuild.mjs
 tsconfig.json
+vitest.config.mts
 GLOSSARY.md

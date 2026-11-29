@@ -264,7 +264,8 @@ export function buildSqliteTableDetail(
     }
   }
 
-  const hasRowid = kind === 'table' && !withoutRowId && exec.canSelectRowid(schema, ref.name);
+  const rowidShadowed = columns.some((c) => c.name.toLowerCase() === 'rowid' && c.primaryKeyOrder === null);
+  const hasRowid = kind === 'table' && !withoutRowId && !rowidShadowed && exec.canSelectRowid(schema, ref.name);
   const editability = resolveTableEditability({
     kind,
     hasRowid,

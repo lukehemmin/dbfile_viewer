@@ -1414,7 +1414,7 @@ class DatabaseSessionImpl implements DatabaseSession {
             }
 
             self.caches.invalidateTableMutations(detail.ref);
-            emitAudit(self.ports, self.config, self.source.label, 'row.insert', firstSql, [], rows.length, startedAt, 'ok');
+            emitAudit(self.ports, self.config, self.source.label, 'row.insert', firstSql, statements[0]?.params ?? [], rows.length, startedAt, 'ok');
             self.emitState();
 
             return {
@@ -1563,7 +1563,7 @@ class DatabaseSessionImpl implements DatabaseSession {
             }
 
             self.caches.invalidateTableMutations(detail.ref);
-            emitAudit(self.ports, self.config, self.source.label, 'row.delete', firstSql, [], items.length, startedAt, 'ok');
+            emitAudit(self.ports, self.config, self.source.label, 'row.delete', firstSql, statements[0]?.params ?? [], items.length, startedAt, 'ok');
             self.emitState();
 
             return {

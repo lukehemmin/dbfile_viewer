@@ -19,7 +19,9 @@ import type {
   SessionConfig,
 } from '../core/hostPorts';
 import { sha256Hex } from '../core/internal/portableEncoding';
+import type { DatabaseSession } from '../core/session';
 import type { SnapshotBackupInfo } from '../shared/sqlTypes';
+import type { HostActionDelegate } from './protocolRouter';
 
 export function uriBasename(uri: vscode.Uri): string {
   const parts = uri.path.split('/').filter(Boolean);
@@ -393,6 +395,32 @@ export function readSessionConfig(): {
       backupMaxRetained,
       backupAutoPrune,
       auditEnabled,
+    },
+  };
+}
+
+export function createVscodeHostDelegate(
+  session: DatabaseSession,
+  backupStorage?: BackupStoragePort,
+): HostActionDelegate {
+  return {
+    async saveExportedFile(format, defaultBaseName, bytes) {
+      const filters: Record<string, string[]> =
+        format === 'csv'
+          ? { CSV: ['csv'] }
+          : { JSON: ['json'] };
+      const target = await vscode.window.showSaveDialog({
+        defaultUri: vscode.Uri.file(`${defaultBaseName}.${format}`),
+        filters,
+      });
+      if (!target) return undefined;
+      await vscode.workspace.fs.writeFile(target, bytes);
+      return target.toString();
+    },
+    async openBackupFolder() {
+      if (session.source.kind === 'sqlite-file' && backupStorage?.openBackupFolder) {
+        await backupStorage.openBackupFolder(session.source);
+      }
     },
   };
 }

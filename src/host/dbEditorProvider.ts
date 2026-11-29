@@ -9,8 +9,9 @@ import type { AuditSink } from '../core/hostPorts';
 import { openDatabaseSession } from '../core/session';
 import type { HostToWebviewMessage } from '../shared/protocol';
 import { DbDocument } from './dbDocument';
-import { createVscodeHostDelegate, routeProtocolMessage } from './protocolRouter';
+import { routeProtocolMessage } from './protocolRouter';
 import {
+  createVscodeHostDelegate,
   readSessionConfig,
   uriBasename,
   VscodeAuditSink,

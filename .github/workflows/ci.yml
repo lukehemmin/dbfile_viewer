@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run compile
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run package
+      - name: Verify VSIX contents (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          VSIX=$(ls *.vsix | head -n 1)
+          unzip -l "$VSIX"
+          unzip -l "$VSIX" | grep -q "out/node/extension.js"
+          unzip -l "$VSIX" | grep -q "out/node/sqliteWorker.js"
+          unzip -l "$VSIX" | grep -q "out/node/node-sqlite3-wasm.wasm"
+          unzip -l "$VSIX" | grep -q "out/web/extension.js"
+          unzip -l "$VSIX" | grep -q "out/webview/main.js"
+          unzip -l "$VSIX" | grep -q "out/wasm/sqlite3.wasm"
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: dbfile-viewer-vsix
+          path: "*.vsix"

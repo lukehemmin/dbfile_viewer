@@ -3,9 +3,8 @@
  * to DatabaseSession / SessionEditor. Guarantees every request settles with a Res.
  */
 
-import * as vscode from 'vscode';
 import type { DatabaseSession } from '../core/session';
-import type { BackupStoragePort, SessionResult } from '../core/hostPorts';
+import type { SessionResult } from '../core/hostPorts';
 import type { Req, Res, SessionError } from '../shared/protocol';
 import type { CellInput, CellPatch, ExpectedCell, FilterSpec, RelationRef, SortSpec, SqlScriptResult } from '../shared/sqlTypes';
 
@@ -39,32 +38,6 @@ function toRes<T>(id: number, result: SessionResult<T>): Res<T> {
 export interface HostActionDelegate {
   saveExportedFile(format: 'csv' | 'json', defaultBaseName: string, bytes: Uint8Array): Promise<string | undefined>;
   openBackupFolder(): Promise<void>;
-}
-
-export function createVscodeHostDelegate(
-  session: DatabaseSession,
-  backupStorage?: BackupStoragePort,
-): HostActionDelegate {
-  return {
-    async saveExportedFile(format, defaultBaseName, bytes) {
-      const filters: Record<string, string[]> =
-        format === 'csv'
-          ? { CSV: ['csv'] }
-          : { JSON: ['json'] };
-      const target = await vscode.window.showSaveDialog({
-        defaultUri: vscode.Uri.file(`${defaultBaseName}.${format}`),
-        filters,
-      });
-      if (!target) return undefined;
-      await vscode.workspace.fs.writeFile(target, bytes);
-      return target.toString();
-    },
-    async openBackupFolder() {
-      if (session.source.kind === 'sqlite-file' && backupStorage?.openBackupFolder) {
-        await backupStorage.openBackupFolder(session.source);
-      }
-    },
-  };
 }
 
 export async function routeProtocolMessage(

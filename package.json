@@ -3,8 +3,13 @@
   "displayName": "%displayName%",
   "description": "%description%",
   "version": "0.0.1",
-  "publisher": "your-publisher",
+  "publisher": "lukehemmin",
   "license": "MIT",
+  "icon": "media/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lukehemmin/dbfile_viewer"
+  },
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -42,10 +47,18 @@
         "viewType": "dbfile.viewer",
         "displayName": "DB File Viewer",
         "selector": [
-          { "filenamePattern": "*.db" },
-          { "filenamePattern": "*.sqlite" },
-          { "filenamePattern": "*.sqlite3" },
-          { "filenamePattern": "*.db3" }
+          {
+            "filenamePattern": "*.db"
+          },
+          {
+            "filenamePattern": "*.sqlite"
+          },
+          {
+            "filenamePattern": "*.sqlite3"
+          },
+          {
+            "filenamePattern": "*.db3"
+          }
         ],
         "priority": "default"
       }
@@ -74,7 +87,12 @@
       "properties": {
         "dbfile.pageSize": {
           "type": "number",
-          "enum": [50, 100, 200, 500],
+          "enum": [
+            50,
+            100,
+            200,
+            500
+          ],
           "default": 200,
           "description": "%config.pageSize%"
         },
@@ -93,13 +111,20 @@
         },
         "dbfile.countMode": {
           "type": "string",
-          "enum": ["cached", "always", "never"],
+          "enum": [
+            "cached",
+            "always",
+            "never"
+          ],
           "default": "cached",
           "description": "%config.countMode%"
         },
         "dbfile.defaultWorkingMode": {
           "type": "string",
-          "enum": ["read-only", "editing"],
+          "enum": [
+            "read-only",
+            "editing"
+          ],
           "default": "read-only",
           "description": "%config.defaultWorkingMode%"
         },
@@ -110,7 +135,10 @@
         },
         "dbfile.backup.location": {
           "type": "string",
-          "enum": ["globalStorage", "sibling"],
+          "enum": [
+            "globalStorage",
+            "sibling"
+          ],
           "default": "globalStorage",
           "description": "%config.backupLocation%"
         },
@@ -137,6 +165,10 @@
     "compile": "node esbuild.mjs",
     "watch": "node esbuild.mjs --watch",
     "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "bench": "node ./scripts/bench.mjs",
     "package": "vsce package --no-dependencies"
   },
   "dependencies": {
@@ -154,7 +186,11 @@
   "devDependencies": {
     "@types/node": "^22.18.0",
     "@types/vscode": "1.90.0",
+    "@vitest/coverage-v8": "^5.1.2",
+    "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.28.2",
-    "typescript": "^5.9.3"
+    "jsdom": "^31.0.1",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
   }
 }
