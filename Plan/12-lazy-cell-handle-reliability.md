@@ -161,7 +161,7 @@ export interface TableDetail {
    - 바깥쪽 `SUBSTR`/`OFFSET` 인자는 검증된 정수 리터럴로 방출해 원본 쿼리의 `?`/`$N` 파라미터 번호가 전혀 밀리지 않는다.
 5. **무결성 검증 & `firstPageCache` 일관성**:
    - `SELECT` 단일 컬럼 조회 시 SQLite `TEXT`의 바이트 길이 오차를 막기 위해 `LENGTH(CAST(c AS BLOB))`·`SUBSTR(CAST(c AS BLOB), ...)`를 사용하고 `typeof(c)`로 타입 드리프트를 검증한다.
-   - **0바이트 `BLOB` 규칙**: `totalBytes === 0`이면 `len === 0`이고 `headCell`이 `string`이 아닌 경우(`null` 또는 빈 `BLOB`)를 정상 통과시키고 `NULL`(`len === null`)이나 빈 `TEXT`는 거부한다.
+   - **0바이트 `BLOB` 규칙**: `totalBytes === 0`이면 `len === 0`이고 `headCell`이 `string`이 아닌 경우(`null` 또는 빈 `BLOB`)를 정상 통과시키고 `NULL`(`len === null`)이나 빈 `TEXT`는 거부한다. 또한 Node 22 `node:sqlite`(Node.js `#67188`)에서 `worker_threads` 경유 0바이트 `Uint8Array`가 `NULL`로 오바인딩되는 문제를 막기 위해 [sqliteWorker.ts](../src/drivers/sqlite/sqliteWorker.ts)가 1바이트 non-null backing store의 0길이 뷰(`new Uint8Array(new ArrayBuffer(1), 0, 0)`)로 파라미터를 정규화한다.
    - `query` 기반(`src: 'query'`) 핸들을 포함하는 `TablePage`는 `CacheCoordinator.firstPage`에 넣지 않아 탭 전환/페이지 재방문 시 퇴거된 `sourceId`가 재공급되지 않게 한다.
 6. **맥락별 오류 메시지 분리**:
 

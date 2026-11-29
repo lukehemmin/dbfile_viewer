@@ -166,6 +166,24 @@ function rowsToColumnsAndCells(
   return { columns, rows, truncated };
 }
 
+// Work around Node 22 node:sqlite (#67188): a zero-length Uint8Array backed by
+// ArrayBuffer(0) (e.g. after worker_threads structured clone) yields a nullptr
+// backing-store pointer that sqlite3_bind_blob interprets as SQL NULL instead of X''.
+const EMPTY_NON_NULL_BLOB = new Uint8Array(new ArrayBuffer(1), 0, 0);
+
+function normalizeNodeSqliteParams(params: readonly unknown[]): readonly unknown[] {
+  let hasEmptyView = false;
+  for (let i = 0; i < params.length; i++) {
+    const p = params[i];
+    if (ArrayBuffer.isView(p) && p.byteLength === 0) {
+      hasEmptyView = true;
+      break;
+    }
+  }
+  if (!hasEmptyView) return params;
+  return params.map((p) => (ArrayBuffer.isView(p) && p.byteLength === 0 ? EMPTY_NON_NULL_BLOB : p));
+}
+
 function openNodeSqliteEngine(
   filePath: string,
   foreignKeysEnabled: boolean,
@@ -198,7 +216,7 @@ function openNodeSqliteEngine(
   ): { readonly columns: readonly string[]; readonly rows: Record<string, unknown>[] } => {
     const stmt = db.prepare(sql);
     stmt.setReadBigInts?.(true);
-    const rows = stmt.all(...params);
+    const rows = stmt.all(...normalizeNodeSqliteParams(params));
     const cols = typeof stmt.columns === 'function' ? stmt.columns().map((c) => c.name) : undefined;
     return {
       columns: cols && cols.length > 0 ? cols : rows[0] ? Object.keys(rows[0]) : [],
@@ -210,7 +228,7 @@ function openNodeSqliteEngine(
     all<T extends Record<string, unknown>>(sql: string, params: readonly unknown[] = []): T[] {
       const stmt = db.prepare(sql);
       stmt.setReadBigInts?.(true);
-      return stmt.all(...params) as T[];
+      return stmt.all(...normalizeNodeSqliteParams(params)) as T[];
     },
     canSelectRowid(schema: string, table: string, alias = 'rowid'): boolean {
       try {
@@ -302,7 +320,7 @@ function openNodeSqliteEngine(
 
           const stmt = db.prepare(spec.sql);
           stmt.setReadBigInts?.(true);
-          const runRes = stmt.run(...spec.params);
+          const runRes = stmt.run(...normalizeNodeSqliteParams(spec.params));
           const changes = typeof runRes.changes === 'bigint' ? Number(runRes.changes) : runRes.changes;
 
           if (spec.expectChanges !== undefined && changes !== spec.expectChanges) {

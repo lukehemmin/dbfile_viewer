@@ -281,10 +281,15 @@ describe.each(harnesses)('DatabaseDriver shared contract [%s]', (harness) => {
           expect(nRes.ok && nRes.data.text === longText).toBe(true);
         }
 
+        const rowZeroPayload = rowZeroPk.cells.payload ?? null;
         const worUpd = await ed.updateRow({ schema: 'main', name: 'wor_blob_pk' }, rowZeroPk.key, [
           { column: 'note', expected: worNote && typeof worNote === 'object' ? worNote : longText, next: 'updated-wor' },
+          { column: 'payload', expected: rowZeroPayload, next: { $t: 'blob', base64: '' } },
         ]);
         expect(worUpd.ok && worUpd.data.row.cells.note === 'updated-wor').toBe(true);
+        if (worUpd.ok) {
+          expect(worUpd.data.row.cells.payload).toMatchObject({ $t: 'blob', bytes: 0, previewHex: '' });
+        }
 
         // Batch delete exercises buildMultiKeySelect with BLOB PKs (scalar.t === 'u') + Undo
         const worDel = await ed.deleteRows({ schema: 'main', name: 'wor_blob_pk' }, [

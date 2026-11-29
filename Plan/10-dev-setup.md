@@ -189,17 +189,18 @@ unzip -l dbfile-viewer-0.0.1.vsix | grep -E "out/(node|web|webview|wasm)"
 
 - TypeScript `strict: true`, `noUncheckedIndexedAccess: true`, `any` 금지(경계는 `unknown` + 런타임 검증).
 - 모든 도메인 어휘는 [GLOSSARY.md](../GLOSSARY.md), 모듈·Seam 어휘는 [02-architecture.md](./02-architecture.md) 및 [docs/adr/](../docs/adr/0001-tiered-sqlite-drivers-and-worker-isolation.md)를 따른다.
-- SQL 조립은 `src/core/internal/dialectSqlBuilder.ts`에만 두고, `node:sqlite` 정수 파라미터는 반드시 `BigInt`로 바인딩한다.
+- SQL 조립은 `src/core/internal/dialectSqlBuilder.ts`에만 두고, `node:sqlite` 정수 파라미터는 반드시 `BigInt`로 바인딩한다. 또한 0바이트 `Uint8Array` 파라미터는 Node 22(`#67188`)의 `NULL` 오바인딩 방지를 위해 [sqliteWorker.ts](../src/drivers/sqlite/sqliteWorker.ts)에서 1바이트 non-null backing store의 0길이 뷰로 정규화한다.
 - 사용자 노출 문자열은 `l10n` 번들로 분리한다.
 - 개발 워크플로는 [07-testing.md](./07-testing.md)의 5대 공개 Seam 수직 슬라이스(`Red → Green → Review`)로 진행한다.
 - 커밋 메시지 규칙: `feat:`, `fix:`, `docs:`, `test:`, `perf:`, `chore:`.
 
 ## 8. CI·릴리즈 및 의존성 운영 가이드
 
-GitHub Actions 운영 중 확인된 3가지 실패/대기 유형별 원인과 표준 대응 절차는 다음과 같다.
+GitHub Actions 운영 중 확인된 4가지 실패/대기 유형별 원인과 표준 대응 절차는 다음과 같다.
 
 | 유형 | 최근 실행 / 상태 | 근본 원인 | 대응 및 운영 지침 |
 |---|---|---|---|
 | **Windows `CI` 테스트 실패** | `#46250490919`, `#46241438222`, `#46235596737` (`windows-latest` `36 passed / 4 failed`) | `` `file://${...}` `` + `new URL().pathname`의 Windows 드라이브 경로 오파싱 및 워커 종료 직후 `EBUSY` 파일 잠금(`edge.db`·`wal.db`) | [07-testing.md](./07-testing.md#windows-ci-크로스플랫폼-테스트-규율-실패-진단-반영) 규율에 따라 `pathToFileURL`/`fileURLToPath`, 세션 `try/finally`, `rmSync` 재시도 적용 완료 |
-| **Release PR `CI` 대기 (`action_required`)** | `#46250513501` (`chore(main): release 0.1.0`, `jobs: []`, `0s`) | [release.yml](../.github/workflows/release.yml)(`#46250490840`)는 정상 성공했으나 `release-please`가 생성한 PR에 대해 저장소 PR 실행 승인 정책으로 잡 시작 전 대기 | GitHub Actions 해당 실행에서 `Approve and run` 수동 승인, 또는 저장소 `Settings → Actions → General`의 PR 실행 승인 정책/`release-please` PAT 검토 |
-| **Dependabot `minimatch` 업데이트 실패** | `#46250502007`, `#46235601147` (`Dependabot Updates`) | `GHSA-g3hv-75wg-m249` (`moderate`, `CWE-405`, `>=7.0.0 <11.0.1`) 패치 경로 계산 중 `devDependencies`의 `@vscode/vsce@4.1.1`이 `minimatch@^10.2.6`을 고정 요구해 `vsce@3.9.1` 다운그레이드 충돌 발생 | `@vscode/vsce`는 VSIX 패키징 전용 개발 의존성이므로 배포 VSIX 런타임 미포함. [package.json](../package.json) `overrides`에 `"minimatch": "^11.0.1"`을 적용하고 `npm run package` + `npm audit`(0건) 호환성 검증 완료 |
+| **Node 22 `node:sqlite` 0B BLOB 바인딩 실패** | `#46254542290` (`ubuntu-latest` Node `v22.23.5` `45 passed / 1 failed`, `windows`/`macos` `cancelled`) | `worker_threads` 구조화 복제된 0바이트 `Uint8Array`(`ArrayBuffer(0)`)가 Node 22 `node:sqlite`(Node.js `#67188`)에서 `nullptr`→SQL `NULL`로 바인딩됨 + [ci.yml](../.github/workflows/ci.yml) 기본 `fail-fast: true` | [sqliteWorker.ts](../src/drivers/sqlite/sqliteWorker.ts) `normalizeNodeSqliteParams`로 non-null 1B backing store 0길이 뷰 정규화, [ci.yml](../.github/workflows/ci.yml) `fail-fast: false` 적용 ([07-testing.md](./07-testing.md#node-22-nodesqlite-런타임-호환-규율-ci-실패-진단-반영)) |
+| **Release PR `CI` 대기 (`action_required`)** | `#46250513501`, `#46254562286` (`chore(main): release 0.1.0`, `jobs: []`, `0s`) | [release.yml](../.github/workflows/release.yml)(`#46250490840`, `#46254542254`)는 정상 성공했으나 `release-please`가 생성한 PR에 대해 저장소 PR 실행 승인 정책으로 잡 시작 전 대기 | GitHub Actions 해당 실행에서 `Approve and run` 수동 승인, 또는 저장소 `Settings → Actions → General`의 PR 실행 승인 정책/`release-please` PAT 검토 |
+| **Dependabot `minimatch` 업데이트 실패** | `#46250502007`, `#46235601147` (`Dependabot Updates`) | `GHSA-g3hv-75wg-m249` (`moderate`, `CWE-405`, `>=7.0.0 <11.0.1`) 패치 경로 계산 중 `devDependencies`의 `@vscode/vsce@4.1.1`이 `minimatch@^10.2.6`을 고정 요구해 `vsce@3.9.1` 다운그레이드 충돌 발생 | `@vscode/vsce`는 VSIX 패키징 전용 개발 의존성이므로 배포 VSIX 런타임 미포함. [package.json](../package.json) `overrides`에 `"minimatch": "^11.0.1"`을 적용하고 `npm run package` + `npm audit`(0건) 호환성 검증 및 GitHub Dependabot 오픈 알림 0건 해소 확인 |

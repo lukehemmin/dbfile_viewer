@@ -94,6 +94,14 @@ GitHub Actions `CI` 워크플로([ci.yml](../.github/workflows/ci.yml), 실행 [
   - [test/fixtures/build.ts:24](../test/fixtures/build.ts#L24) `withTempDir`의 `fs.rmSync`에 `maxRetries: 10, retryDelay: 100` 옵션을 적용해 `worker.terminate()` 취소 테스트 직후 `wal.db` 해제 지연으로 인한 `EBUSY`를 방지한다.
 - **검증 Seam**: 기존 **Seam 1**(`driverContract.test.ts`), **Seam 2**(`databaseSession.test.ts` — `resolveSqliteFilePath` Windows `file:///C:/...` 회귀 포함), **Seam 4**(`protocolRouter.test.ts`) 및 GitHub Actions `windows-latest` 매트릭스 전량 통과로 검증한다.
 
+### Node 22 `node:sqlite` 런타임 호환 규율 (CI 실패 진단 반영)
+
+GitHub Actions `CI` 워크플로([ci.yml](../.github/workflows/ci.yml), 실행 [`#46254542290`](https://github.com/lukehemmin/dbfile_viewer/actions/runs/46254542290))에서 `ubuntu-latest`(Node `v22.23.5`)의 [driverContract.test.ts](../test/integration/driverContract.test.ts#L263-L268) `NodeSqliteDriver` `wor_blob_pk` 0바이트 `BLOB` PK(`X''`) 조회가 `HANDLE_EXPIRED`로 실패(`45 passed / 1 failed`)하고, 기본 `fail-fast: true`로 인해 `windows-latest`·`macos-latest` 잡이 자동 취소(`cancelled`)되었다.
+
+- **근본 원인 (Node.js `#67188`)**: `worker_threads`의 `postMessage` 구조화 복제가 0바이트 `Uint8Array`를 `new Uint8Array(new ArrayBuffer(0))`로 역직렬화하며, Node 22 `node:sqlite`는 0바이트 `ArrayBuffer`의 `nullptr` backing-store 포인터를 `sqlite3_bind_blob()`에 그대로 전달해 빈 `BLOB`(`X''`) 대신 **SQL `NULL`**로 오바인딩한다(VS Code 데스크톱 Electron/Node 22 런타임에서도 동일하게 영향받음).
+- **워커 바인딩 규율**: `openNodeSqliteEngine`([sqliteWorker.ts](../src/drivers/sqlite/sqliteWorker.ts))의 모든 `stmt.all` · `stmt.run` 호출 직전에 `ArrayBuffer.isView(p) && p.byteLength === 0`인 파라미터를 **1바이트 non-null backing store를 가진 0길이 뷰**(`new Uint8Array(new ArrayBuffer(1), 0, 0)`)로 정규화해 항상 `X''`로 바인딩되도록 보장한다.
+- **CI 매트릭스 수집 규율**: [ci.yml](../.github/workflows/ci.yml) `strategy.fail-fast: false`를 적용해 특정 OS에서 실패하더라도 `ubuntu-latest`·`windows-latest`·`macos-latest` 3개 OS 결과를 모두 끝까지 수집한다.
+
 ## 5. 수동 QA 체크리스트 (릴리스 전)
 
 - [ ] Windows / macOS / Linux 데스크톱 및 `vscode.dev` 사이드로드에서 `.db` 열기·조회·편집 동작
