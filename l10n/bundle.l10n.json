@@ -1,0 +1,15 @@
+{
+  "Enable Editing": "Enable Editing",
+  "Cancel": "Cancel",
+  "Backup & Continue": "Backup & Continue",
+  "Skip Backup (Risky)": "Skip Backup (Risky)",
+  "Execute": "Execute",
+  "Undo": "Undo",
+  "Open Folder": "Open Folder",
+  "Unlock editing on \"{0}\"? Direct writes modify the database. Backup storage: {1}.": "Unlock editing on \"{0}\"? Direct writes modify the database. Backup storage: {1}.",
+  "\"{0}\" is {1} MB. Creating a Snapshot Backup before first write may take time and disk space.": "\"{0}\" is {1} MB. Creating a Snapshot Backup before first write may take time and disk space.",
+  "Snapshot Backup created: {0}": "Snapshot Backup created: {0}",
+  "This action cannot be automatically undone and modifies {0}. Continue?": "This action cannot be automatically undone and modifies {0}. Continue?",
+  "Type \"{0}\" to confirm dangerous operation: {1}": "Type \"{0}\" to confirm dangerous operation: {1}",
+  "Undo {0} on \"{1}\" ({2})?": "Undo {0} on \"{1}\" ({2})?"
+}

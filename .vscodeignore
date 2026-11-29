@@ -1,0 +1,15 @@
+src/**
+test/**
+spike/**
+Plan/**
+docs/**
+scripts/**
+bench/**
+node_modules/**
+**/*.ts
+**/*.tsx
+**/*.map
+.vscode/**
+esbuild.mjs
+tsconfig.json
+GLOSSARY.md

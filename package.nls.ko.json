@@ -1,0 +1,17 @@
+{
+  "displayName": "DB File Viewer",
+  "description": "VS Code 및 vscode.dev에서 별도 프로그램 없이 SQLite .db 파일을 직접 열어 조회하고 안전하게 편집합니다.",
+  "untrustedWorkspaceDescription": "신뢰할 수 없는 작업 영역에서는 데이터베이스를 읽기 전용 모드로 엽니다.",
+  "command.openFile": "DB: 데이터베이스 파일 열기",
+  "command.openPath": "DB: 경로로 데이터베이스 열기",
+  "config.pageSize": "데이터 그리드 페이지당 기본 행 수 (50, 100, 200, 500).",
+  "config.maxRowsPerMessage": "단일 메시지당 최대 전송 행 수 상한 (최대 500).",
+  "config.queryTimeoutMs": "쿼리 및 쓰기 배치 타임아웃 (밀리초).",
+  "config.countMode": "행 수 계산 방식 (cached / always / never).",
+  "config.defaultWorkingMode": "쓰기 가능한 데이터베이스를 열 때 기본 Working Mode.",
+  "config.foreignKeys": "모든 SQLite 드라이버에서 PRAGMA foreign_keys = ON 강제 적용.",
+  "config.backupLocation": "Snapshot Backup 저장 위치 (globalStorage / sibling).",
+  "config.backupMaxRetained": "데이터베이스당 보관할 최대 Snapshot Backup 수.",
+  "config.backupAutoPrune": "maxRetained를 초과한 오래된 Snapshot Backup 자동 정리 여부.",
+  "config.auditEnabled": "실행된 쓰기 SQL과 소요 시간을 DB File Viewer 출력 채널에 기록."
+}

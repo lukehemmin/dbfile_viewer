@@ -1,0 +1,160 @@
+{
+  "name": "dbfile-viewer",
+  "displayName": "%displayName%",
+  "description": "%description%",
+  "version": "0.0.1",
+  "publisher": "your-publisher",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "main": "./out/node/extension.js",
+  "browser": "./out/web/extension.js",
+  "l10n": "./l10n",
+  "capabilities": {
+    "virtualWorkspaces": {
+      "supported": true
+    },
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "%untrustedWorkspaceDescription%"
+    }
+  },
+  "categories": [
+    "Other",
+    "Data Science"
+  ],
+  "keywords": [
+    "sqlite",
+    "database",
+    "db",
+    "viewer",
+    "sql"
+  ],
+  "activationEvents": [
+    "onCustomEditor:dbfile.viewer",
+    "onCommand:dbfile.openFile",
+    "onCommand:dbfile.openPath"
+  ],
+  "contributes": {
+    "customEditors": [
+      {
+        "viewType": "dbfile.viewer",
+        "displayName": "DB File Viewer",
+        "selector": [
+          { "filenamePattern": "*.db" },
+          { "filenamePattern": "*.sqlite" },
+          { "filenamePattern": "*.sqlite3" },
+          { "filenamePattern": "*.db3" }
+        ],
+        "priority": "default"
+      }
+    ],
+    "commands": [
+      {
+        "command": "dbfile.openFile",
+        "title": "%command.openFile%"
+      },
+      {
+        "command": "dbfile.openPath",
+        "title": "%command.openPath%"
+      }
+    ],
+    "menus": {
+      "explorer/context": [
+        {
+          "command": "dbfile.openFile",
+          "when": "resourceExtname =~ /^\\.(db|sqlite|sqlite3|db3)$/",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "DB File Viewer",
+      "properties": {
+        "dbfile.pageSize": {
+          "type": "number",
+          "enum": [50, 100, 200, 500],
+          "default": 200,
+          "description": "%config.pageSize%"
+        },
+        "dbfile.maxRowsPerMessage": {
+          "type": "number",
+          "default": 500,
+          "maximum": 500,
+          "minimum": 1,
+          "description": "%config.maxRowsPerMessage%"
+        },
+        "dbfile.queryTimeoutMs": {
+          "type": "number",
+          "default": 30000,
+          "minimum": 1000,
+          "description": "%config.queryTimeoutMs%"
+        },
+        "dbfile.countMode": {
+          "type": "string",
+          "enum": ["cached", "always", "never"],
+          "default": "cached",
+          "description": "%config.countMode%"
+        },
+        "dbfile.defaultWorkingMode": {
+          "type": "string",
+          "enum": ["read-only", "editing"],
+          "default": "read-only",
+          "description": "%config.defaultWorkingMode%"
+        },
+        "dbfile.sqlite.foreignKeys": {
+          "type": "boolean",
+          "default": true,
+          "description": "%config.foreignKeys%"
+        },
+        "dbfile.backup.location": {
+          "type": "string",
+          "enum": ["globalStorage", "sibling"],
+          "default": "globalStorage",
+          "description": "%config.backupLocation%"
+        },
+        "dbfile.backup.maxRetained": {
+          "type": "number",
+          "default": 5,
+          "minimum": 1,
+          "description": "%config.backupMaxRetained%"
+        },
+        "dbfile.backup.autoPrune": {
+          "type": "boolean",
+          "default": false,
+          "description": "%config.backupAutoPrune%"
+        },
+        "dbfile.audit.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "%config.auditEnabled%"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "package": "vsce package --no-dependencies"
+  },
+  "dependencies": {
+    "@codemirror/autocomplete": "^6.20.4",
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/lang-sql": "^6.10.0",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.2",
+    "@lezer/highlight": "^1.2.5",
+    "@sqlite.org/sqlite-wasm": "3.54.1-build1",
+    "node-sqlite3-wasm": "0.8.61",
+    "preact": "^11.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.18.0",
+    "@types/vscode": "1.90.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "Enable Editing": "편집 잠금 해제",
+  "Cancel": "취소",
+  "Backup & Continue": "백업 후 계속",
+  "Skip Backup (Risky)": "백업 건너뛰기(위험)",
+  "Execute": "실행",
+  "Undo": "되돌리기",
+  "Open Folder": "백업 폴더 열기",
+  "Unlock editing on \"{0}\"? Direct writes modify the database. Backup storage: {1}.": "\"{0}\"의 편집 잠금을 해제할까요? 수정 시 DB 파일에 직접 반영됩니다. 백업 위치: {1}.",
+  "\"{0}\" is {1} MB. Creating a Snapshot Backup before first write may take time and disk space.": "\"{0}\" 파일 크기가 {1} MB입니다. 첫 쓰기 전 Snapshot Backup 생성에 시간과 디스크 공간이 필요합니다.",
+  "Snapshot Backup created: {0}": "Snapshot Backup을 만들었습니다: {0}",
+  "This action cannot be automatically undone and modifies {0}. Continue?": "이 작업은 {0}에 영향을 미치며 주의가 필요합니다. 계속할까요?",
+  "Type \"{0}\" to confirm dangerous operation: {1}": "위험 작업 확인을 위해 \"{0}\"을(를) 정확히 입력하세요: {1}",
+  "Undo {0} on \"{1}\" ({2})?": "\"{1}\"의 {0} 변경({2})을 되돌릴까요?"
+}

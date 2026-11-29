@@ -1,0 +1,17 @@
+{
+  "displayName": "DB File Viewer",
+  "description": "Open, inspect, and safely edit SQLite .db files directly in VS Code and vscode.dev",
+  "untrustedWorkspaceDescription": "Opens databases in read-only mode inside untrusted workspaces.",
+  "command.openFile": "DB: Open Database File",
+  "command.openPath": "DB: Open Database from Path",
+  "config.pageSize": "Default rows per page in the data grid (50, 100, 200, or 500).",
+  "config.maxRowsPerMessage": "Hard upper bound on rows transferred per message (max 500).",
+  "config.queryTimeoutMs": "Timeout in milliseconds for queries and write batches.",
+  "config.countMode": "Row count strategy: cached, always, or never.",
+  "config.defaultWorkingMode": "Initial Working Mode when opening a writable database.",
+  "config.foreignKeys": "Enforce PRAGMA foreign_keys = ON across SQLite drivers.",
+  "config.backupLocation": "Where Snapshot Backups are stored: globalStorage or sibling.",
+  "config.backupMaxRetained": "Maximum retained Snapshot Backups per database.",
+  "config.backupAutoPrune": "Automatically prune oldest Snapshot Backups beyond maxRetained.",
+  "config.auditEnabled": "Write executed mutation SQL and timing to the DB File Viewer output channel."
+}
