@@ -356,10 +356,10 @@ describe('Driver-specific capabilities & safety', () => {
 
           // Cancel a runaway recursive CTE query mid-flight via worker.terminate()
           const slowPromise = session.query(
-            'WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r WHERE x < 100000000) SELECT COUNT(*) FROM r',
+            'WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r WHERE x < 8000000) SELECT COUNT(*) FROM r',
             { requestId: 4242, timeoutMs: 15_000 },
           );
-          await new Promise((r) => setTimeout(r, 80));
+          await new Promise((r) => setTimeout(r, 50));
           const cancelled = await session.cancel(4242);
           expect(cancelled).toBe(true);
           const slowRes = await slowPromise;
@@ -375,7 +375,7 @@ describe('Driver-specific capabilities & safety', () => {
         wal.releaseLock();
       }
     });
-  });
+  }, 15_000);
 
   it('NodeWasmSqliteDriver flags WAL databases as non-writable or guides upgrade/checkpoint', async () => {
     await withTempDir(async (dir) => {

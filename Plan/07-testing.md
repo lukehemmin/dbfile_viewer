@@ -92,6 +92,8 @@ GitHub Actions `CI` 워크플로([ci.yml](../.github/workflows/ci.yml), 실행 [
 - **Windows 파일 잠금(`EBUSY`) 방지 규율**: Windows 커널은 열린/종료 직전 SQLite 파일의 `unlink`를 거부한다.
   - 모든 세션 생성 테스트는 `try / finally`로 `await session.close()`를 보장해 앞선 단언 실패 시에도 워커 핸들이 남지 않게 한다(`edge.db` `EBUSY` 방지).
   - [test/fixtures/build.ts:24](../test/fixtures/build.ts#L24) `withTempDir`의 `fs.rmSync`에 `maxRetries: 10, retryDelay: 100` 옵션을 적용해 `worker.terminate()` 취소 테스트 직후 `wal.db` 해제 지연으로 인한 `EBUSY`를 방지한다.
+  - (`#46256073059` 진단 반영) `node:sqlite`(`#62227`, `sqlite3_interrupt()` 미지원)에서 `worker.terminate()`는 실행 중인 동기 C++ 쿼리가 끝날 때까지 파일 핸들을 유지하므로, `NodeWorkerSqliteDriver`([nodeWorkerDriverBase.ts](../src/drivers/sqlite/nodeWorkerDriverBase.ts))가 모든 종료 중 워커(`terminatingWorkers`)를 추적하고 `close()`에서 `Promise.allSettled`로 OS 핸들 해제까지 대기해야 한다.
+  - `session.cancel()`([session.ts](../src/core/session.ts))은 드라이버 취소를 먼저 실행해 워커 재기동 및 캐시 무효화가 누락되지 않게 하고, 취소 계약 테스트([driverContract.test.ts](../test/integration/driverContract.test.ts))의 재귀 CTE 반복 수는 `8_000_000`(50ms 후 취소, 1~2초 내 정리)으로 적정화한다.
 - **검증 Seam**: 기존 **Seam 1**(`driverContract.test.ts`), **Seam 2**(`databaseSession.test.ts` — `resolveSqliteFilePath` Windows `file:///C:/...` 회귀 포함), **Seam 4**(`protocolRouter.test.ts`) 및 GitHub Actions `windows-latest` 매트릭스 전량 통과로 검증한다.
 
 ### Node 22 `node:sqlite` 런타임 호환 규율 (CI 실패 진단 반영)

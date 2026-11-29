@@ -69,6 +69,7 @@ export class NodeWorkerSqliteDriver implements DatabaseDriver {
   private pending: PendingCall | null = null;
   private queue: Promise<void> = Promise.resolve();
   private closed = false;
+  private readonly terminatingWorkers = new Set<Promise<number>>();
 
   private constructor(
     private readonly engine: WorkerEngineKind,
@@ -115,22 +116,27 @@ export class NodeWorkerSqliteDriver implements DatabaseDriver {
     const scriptPath = workerScriptPath ?? path.join(__dirname, 'sqliteWorker.js');
     const filePath = resolveSqliteFilePath(source);
     const worker = new Worker(scriptPath);
-    const initial = await sendOneOffOpen(worker, {
-      kind: 'open',
-      engine,
-      filePath,
-      foreignKeysEnabled: opts.foreignKeysEnabled,
-      queryTimeoutMs: opts.queryTimeoutMs,
-    }, opts.signal);
+    try {
+      const initial = await sendOneOffOpen(worker, {
+        kind: 'open',
+        engine,
+        filePath,
+        foreignKeysEnabled: opts.foreignKeysEnabled,
+        queryTimeoutMs: opts.queryTimeoutMs,
+      }, opts.signal);
 
-    return new NodeWorkerSqliteDriver(
-      engine,
-      filePath,
-      scriptPath,
-      { foreignKeysEnabled: opts.foreignKeysEnabled, queryTimeoutMs: opts.queryTimeoutMs },
-      initial,
-      worker,
-    );
+      return new NodeWorkerSqliteDriver(
+        engine,
+        filePath,
+        scriptPath,
+        { foreignKeysEnabled: opts.foreignKeysEnabled, queryTimeoutMs: opts.queryTimeoutMs },
+        initial,
+        worker,
+      );
+    } catch (err) {
+      await worker.terminate().catch(() => 0);
+      throw err;
+    }
   }
 
   private attachWorkerHandlers(worker: Worker): void {
@@ -168,23 +174,43 @@ export class NodeWorkerSqliteDriver implements DatabaseDriver {
     });
   }
 
+  private trackTermination(w: Worker): Promise<number> {
+    const term = w.terminate().catch(() => 0);
+    this.terminatingWorkers.add(term);
+    void term.finally(() => {
+      this.terminatingWorkers.delete(term);
+    });
+    return term;
+  }
+
   private async ensureWorker(): Promise<Worker> {
     if (this.closed) throw new Error('Driver is closed');
     if (this.worker) return this.worker;
 
     const fresh = new Worker(this.workerScriptPath);
-    const openRes = await sendOneOffOpen(fresh, {
-      kind: 'open',
-      engine: this.engine,
-      filePath: this.filePath,
-      foreignKeysEnabled: this.openOpts.foreignKeysEnabled,
-      queryTimeoutMs: this.openOpts.queryTimeoutMs,
-    });
-    this.capabilities = openRes.capabilities;
-    this.notices = openRes.notices;
-    this.worker = fresh;
-    this.attachWorkerHandlers(fresh);
-    return fresh;
+    try {
+      const openRes = await sendOneOffOpen(fresh, {
+        kind: 'open',
+        engine: this.engine,
+        filePath: this.filePath,
+        foreignKeysEnabled: this.openOpts.foreignKeysEnabled,
+        queryTimeoutMs: this.openOpts.queryTimeoutMs,
+      });
+      if (this.closed) {
+        await this.trackTermination(fresh);
+        throw new Error('Driver is closed');
+      }
+      this.capabilities = openRes.capabilities;
+      this.notices = openRes.notices;
+      this.worker = fresh;
+      this.attachWorkerHandlers(fresh);
+      return fresh;
+    } catch (err) {
+      if (this.worker !== fresh) {
+        await this.trackTermination(fresh);
+      }
+      throw err;
+    }
   }
 
   private call<K extends WorkerRequestPayload['kind']>(
@@ -227,7 +253,7 @@ export class NodeWorkerSqliteDriver implements DatabaseDriver {
     return task;
   }
 
-  private async terminateActiveWorker(): Promise<boolean> {
+  private async terminateActiveWorker(opts?: { readonly awaitExit?: boolean }): Promise<boolean> {
     const w = this.worker;
     if (!w) return false;
     this.worker = null;
@@ -237,7 +263,10 @@ export class NodeWorkerSqliteDriver implements DatabaseDriver {
       current.abortCleanup?.();
       current.reject(new Error('CANCELLED:Query interrupted via worker termination'));
     }
-    await w.terminate();
+    const term = this.trackTermination(w);
+    if (opts?.awaitExit) {
+      await term;
+    }
     return true;
   }
 
@@ -255,7 +284,7 @@ export class NodeWorkerSqliteDriver implements DatabaseDriver {
   }
 
   private async reloadWorker(): Promise<{ readonly capabilities: Capabilities; readonly notices: readonly SessionNotice[] }> {
-    await this.terminateActiveWorker();
+    await this.terminateActiveWorker({ awaitExit: true });
     await this.ensureWorker();
     return { capabilities: this.capabilities, notices: this.notices };
   }
@@ -311,29 +340,38 @@ export class NodeWorkerSqliteDriver implements DatabaseDriver {
   }
 
   async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
-    const w = this.worker;
-    if (!w) return;
-    try {
-      await Promise.race([
-        new Promise<void>((resolve) => {
-          const reqId = this.nextReqId++;
-          const onMsg = (msg: WorkerResponseMessage) => {
-            if (msg.reqId === reqId) {
-              w.off('message', onMsg);
-              resolve();
-            }
-          };
-          w.on('message', onMsg);
-          w.postMessage({ kind: 'close', reqId });
-        }),
-        new Promise<void>((resolve) => setTimeout(resolve, 400)),
-      ]);
-    } finally {
-      this.worker = null;
-      await w.terminate();
+    if (this.closed) {
+      await Promise.allSettled([...this.terminatingWorkers]);
+      return;
     }
+    this.closed = true;
+    if (this.pending !== null) {
+      void this.terminateActiveWorker();
+    } else {
+      const w = this.worker;
+      if (w) {
+        try {
+          await Promise.race([
+            new Promise<void>((resolve) => {
+              const reqId = this.nextReqId++;
+              const onMsg = (msg: WorkerResponseMessage) => {
+                if (msg.reqId === reqId) {
+                  w.off('message', onMsg);
+                  resolve();
+                }
+              };
+              w.on('message', onMsg);
+              w.postMessage({ kind: 'close', reqId });
+            }),
+            new Promise<void>((resolve) => setTimeout(resolve, 2000)),
+          ]);
+        } finally {
+          this.worker = null;
+          await this.trackTermination(w);
+        }
+      }
+    }
+    await Promise.allSettled([...this.terminatingWorkers]);
   }
 }
 

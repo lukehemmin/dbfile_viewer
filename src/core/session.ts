@@ -1197,15 +1197,15 @@ class DatabaseSessionImpl implements DatabaseSession {
 
   async cancel(requestId: RequestId): Promise<boolean> {
     if (this.closed) return false;
-    const aborted = this.inFlight.abort(requestId, 'user-cancelled');
     if (this.driver.facets.cancellation && typeof requestId === 'number') {
       const driverRes = await this.driver.facets.cancellation.cancel(requestId);
+      const aborted = this.inFlight.abort(requestId, 'user-cancelled');
       if (driverRes.restarted) {
         this.caches.invalidateAll();
       }
       return aborted || driverRes.cancelled;
     }
-    return aborted;
+    return this.inFlight.abort(requestId, 'user-cancelled');
   }
 
   async close(): Promise<void> {
