@@ -97,12 +97,20 @@ export async function routeProtocolMessage(
 
       case 'blob.get':
         if (typeof req.ref !== 'string') return invalidReq(req.id, 'Missing blob ref.');
+        if (
+          (req.offset !== undefined &&
+            (typeof req.offset !== 'number' || !Number.isSafeInteger(req.offset) || req.offset < 0)) ||
+          (req.length !== undefined &&
+            (typeof req.length !== 'number' || !Number.isSafeInteger(req.length) || req.length < 0))
+        ) {
+          return invalidReq(req.id, 'Invalid blob offset or length.');
+        }
         return toRes(
           req.id,
           await session.getBlob(req.ref, {
             ...opts,
-            offset: typeof req.offset === 'number' ? req.offset : undefined,
-            length: typeof req.length === 'number' ? req.length : undefined,
+            offset: req.offset,
+            length: req.length,
           }),
         );
 

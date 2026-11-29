@@ -61,6 +61,7 @@ import {
   compileExportSql,
   compileInsertRow,
   compilePageQuery,
+  compileSelectBlobSliceByKey,
   compileSelectRowByKey,
   compileUpdateByKey,
   encodePageCursor,
@@ -838,7 +839,13 @@ class DatabaseSessionImpl implements DatabaseSession {
     if (!decoded || decoded.kind !== 'blob') {
       return { ok: false, error: { code: 'INVALID_REQUEST', message: 'Invalid blob reference.' } };
     }
-    const sliceOffset = Math.max(0, opts?.offset ?? 0);
+    if (
+      (opts?.offset !== undefined && (!Number.isSafeInteger(opts.offset) || opts.offset < 0)) ||
+      (opts?.length !== undefined && (!Number.isSafeInteger(opts.length) || opts.length < 0))
+    ) {
+      return { ok: false, error: { code: 'INVALID_REQUEST', message: 'Invalid blob offset or length.' } };
+    }
+    const sliceOffset = opts?.offset ?? 0;
     const sliceLen = opts?.length;
 
     const sliceBytes = (bytes: Uint8Array) => {
@@ -866,19 +873,33 @@ class DatabaseSessionImpl implements DatabaseSession {
       const detail = await this.ensureTableDetail(rel, signal);
       const rowKey = decodeRowKey(decoded.rowKey, rel);
       if (!rowKey) throw new Error('INVALID_ARGUMENT:Invalid RowKey in BlobRef');
-      const selectSql = compileSelectRowByKey(this.dialect, detail, rowKey);
-      const res = await this.driver.query(selectSql.sql, selectSql.params, {
+      const selectSlice = compileSelectBlobSliceByKey(
+        this.dialect,
+        detail,
+        rowKey,
+        decoded.column,
+        sliceOffset,
+        sliceLen,
+      );
+      const res = await this.driver.query(selectSlice.sql, selectSlice.params, {
         requestId,
         signal,
         maxRows: 1,
         inlineLimits: 'unbounded',
       });
-      const colIdx = res.columns.indexOf(decoded.column);
-      const cell = colIdx >= 0 ? res.rows[0]?.[colIdx] : null;
-      if (cell !== null && typeof cell === 'object' && '$k' in cell && cell.$k === 'blob' && cell.spilledBody) {
-        return sliceBytes(cell.spilledBody);
+      const chunkCell = res.rows[0]?.[0] ?? null;
+      let chunkBytes: Uint8Array = new Uint8Array();
+      if (chunkCell !== null && typeof chunkCell === 'object' && '$k' in chunkCell && chunkCell.$k === 'blob') {
+        chunkBytes = chunkCell.spilledBody ?? new Uint8Array();
+      } else if (typeof chunkCell === 'string') {
+        chunkBytes = utf8Encode(chunkCell);
       }
-      return sliceBytes(new Uint8Array());
+      const totalBytes = isSimpleNumber(res.rows[0]?.[1] ?? chunkBytes.byteLength);
+      return {
+        bytesBase64: bytesToBase64(chunkBytes),
+        totalBytes,
+        offset: sliceOffset,
+      };
     });
   }
 

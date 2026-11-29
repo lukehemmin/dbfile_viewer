@@ -17,7 +17,7 @@ interface QueryEditorProps {
   readonly onRunSql: (sql: string) => void;
   readonly onCancelRun: (reqId: number) => void;
   readonly onExportSql: (format: 'csv' | 'json') => void;
-  readonly onInspectCell: (column: string, value: CellValue) => void;
+  readonly onInspectCell: (column: string, value: CellValue, rowIndex: number) => void;
 }
 
 const vsCodeHighlightStyle = HighlightStyle.define([
@@ -216,7 +216,7 @@ export function QueryEditor(props: QueryEditorProps) {
                             return (
                               <td
                                 key={cIdx}
-                                onClick={() => props.onInspectCell(colName, val)}
+                                onClick={() => props.onInspectCell(colName, val, rIdx)}
                                 title={formatCellDisplay(val)}
                               >
                                 {val === null ? (

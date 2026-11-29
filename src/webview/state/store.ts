@@ -7,6 +7,7 @@ import {
   isCatalogGroupNode,
   type CatalogNode,
   type CellValue,
+  type ColumnInfo,
   type FilterSpec,
   type PageCursor,
   type RelationRef,
@@ -14,9 +15,10 @@ import {
   type SessionSnapshot,
   type SortSpec,
   type SqlScriptResult,
-  type TableDetail,
   type TablePage,
 } from '../../shared/sqlTypes';
+import type { BlobSignatureInfo } from './cellValueFormat';
+import type { PersistedTableLayout } from './gridLayout';
 
 export interface TableTabState {
   readonly kind: 'table';
@@ -63,15 +65,37 @@ export interface InlineEditDraft {
   readonly isNull: boolean;
 }
 
-export interface DrawerInspection {
+export type InspectorDock = 'right' | 'bottom';
+
+export interface CellInspectionTarget {
+  readonly tabId: string;
+  readonly table?: RelationRef;
+  readonly rowKey: string | null;
+  readonly rowIndex: number;
   readonly column: string;
+  readonly columnInfo?: ColumnInfo;
   readonly value: CellValue;
+  readonly editable: boolean;
+  readonly canUnlockEditing: boolean;
   readonly loading: boolean;
   readonly fullText?: string;
+  readonly initialDraftText?: string;
   readonly hexDump?: string;
+  readonly utf8Preview?: string;
   readonly base64Bytes?: string;
   readonly totalBytes?: number;
+  readonly blobSignature?: BlobSignatureInfo;
+  readonly blobChunkOffset?: number;
+  readonly blobChunkLength?: number;
+  readonly blobChunkLoading?: boolean;
+  readonly imageDataUrl?: string;
+  readonly imageLoading?: boolean;
+  readonly imageNeedsManualLoad?: boolean;
+  readonly blobDownloading?: boolean;
   readonly error?: string;
+  readonly conflictValue?: CellValue;
+  readonly conflictMessage?: string;
+  readonly startInEditMode?: boolean;
 }
 
 export interface PersistedWebviewState {
@@ -81,6 +105,10 @@ export interface PersistedWebviewState {
   readonly queryTabs: readonly { readonly id: string; readonly title: string; readonly sql: string }[];
   readonly openTables: readonly { readonly schema?: string; readonly name: string }[];
   readonly queryHistory: readonly string[];
+  readonly inspectorDock?: InspectorDock;
+  readonly inspectorSize?: number;
+  readonly inspectorLiveFollow?: boolean;
+  readonly tableLayouts?: Readonly<Record<string, PersistedTableLayout>>;
 }
 
 export function tabIdForTable(ref: RelationRef): string {
@@ -142,8 +170,9 @@ export function collectCatalogTables(nodes: readonly CatalogNode[]): readonly Re
 export function hasPendingUnsentWork(
   tabs: readonly EditorTab[],
   inlineEdit: InlineEditDraft | null,
+  inspectorDirty = false,
 ): boolean {
-  if (inlineEdit !== null) return true;
+  if (inlineEdit !== null || inspectorDirty) return true;
   return tabs.some(
     (t) => t.kind === 'query' && t.sql.trim().length > 0 && t.sql !== t.executedSql,
   );

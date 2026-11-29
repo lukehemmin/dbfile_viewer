@@ -6,6 +6,7 @@ docs/**
 scripts/**
 bench/**
 coverage/**
+image/**
 node_modules/**
 **/*.ts
 **/*.tsx

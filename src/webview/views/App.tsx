@@ -5,12 +5,12 @@ import type {
   CatalogNode,
   CellInput,
   CellValue,
+  ColumnInfo,
   ExportResult,
   FilterSpec,
   RelationRef,
   RowCount,
   RowDeleteResult,
-  RowKey,
   RowMutationResult,
   SessionSnapshot,
   SqlScriptResult,
@@ -20,38 +20,53 @@ import type {
 } from '../../shared/sqlTypes';
 import { WebviewMessageBus } from '../messageBus';
 import {
+  BLOB_PREVIEW_CHUNK_BYTES,
+  detectBlobSignature,
+  formatHexDump,
+  IMAGE_AUTO_PREVIEW_MAX_BYTES,
+} from '../state/cellValueFormat';
+import {
+  createGridLayout,
+  type GridLayoutState,
+  restoreGridLayout,
+  serializeGridLayout,
+  type PersistedTableLayout,
+} from '../state/gridLayout';
+import {
+  type CellInspectionTarget,
   collectCatalogTables,
-  type DrawerInspection,
   type EditorTab,
   hasPendingUnsentWork,
   type InlineEditDraft,
+  type InspectorDock,
   type PersistedWebviewState,
   type QueryTabState,
   tabIdForTable,
   type TableTabState,
 } from '../state/store';
 import { AddRowDialog } from './AddRowDialog';
-import { CellDrawer } from './CellDrawer';
-import { DataGrid } from './DataGrid';
+import { CellInspector } from './CellInspector';
+import { DataGrid, type CellFocusNotification } from './DataGrid';
 import { QueryEditor } from './QueryEditor';
 import { SchemaTree } from './SchemaTree';
+
+interface OpenInspectorArgs {
+  readonly tabId: string;
+  readonly table?: RelationRef;
+  readonly tableEditable: boolean;
+  readonly rowIndex: number;
+  readonly rowKey: string | null;
+  readonly col: ColumnInfo;
+  readonly value: CellValue;
+  readonly startEditing?: boolean;
+  readonly initialDraftText?: string;
+}
 
 function base64ToBlobBytes(base64: string): Uint8Array {
   const bin = atob(base64);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
-}
-
-function bytesToHexDump(bytes: Uint8Array): string {
-  const lines: string[] = [];
-  for (let off = 0; off < bytes.length; off += 16) {
-    const chunk = bytes.subarray(off, off + 16);
-    const hex = Array.from(chunk, (b) => b.toString(16).padStart(2, '0')).join(' ');
-    const ascii = Array.from(chunk, (b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : '.')).join('');
-    lines.push(`${off.toString(16).padStart(8, '0')}  ${hex.padEnd(47, ' ')}  ${ascii}`);
-  }
-  return lines.join('\n');
 }
 
 export function App() {
@@ -69,13 +84,26 @@ export function App() {
   const [sidebarWidth, setSidebarWidth] = useState(250);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [inlineEdit, setInlineEdit] = useState<InlineEditDraft | null>(null);
-  const [drawer, setDrawer] = useState<DrawerInspection | null>(null);
+  const [inspectorTarget, setInspectorTarget] = useState<CellInspectionTarget | null>(null);
+  const [inspectorDock, setInspectorDock] = useState<InspectorDock>('right');
+  const [inspectorRightSize, setInspectorRightSize] = useState(360);
+  const [inspectorBottomSize, setInspectorBottomSize] = useState(240);
+  const [inspectorLiveFollow, setInspectorLiveFollow] = useState(true);
+  const [inspectorDirty, setInspectorDirty] = useState(false);
+  const [inspectorSaving, setInspectorSaving] = useState(false);
+  const [pendingSwitchReq, setPendingSwitchReq] = useState<OpenInspectorArgs | null>(null);
+  const [tableLayouts, setTableLayouts] = useState<Record<string, GridLayoutState>>({});
   const [addRowOpen, setAddRowOpen] = useState(false);
   const [queryHistory, setQueryHistory] = useState<string[]>([]);
   const [externalChange, setExternalChange] = useState<{ mtime: number; size: number } | null>(null);
   const [toast, setToast] = useState<{ level: 'info' | 'warn' | 'error'; message: string } | null>(null);
   const [liveMsg, setLiveMsg] = useState('');
   const queryCounterRef = useRef(1);
+  const inspectorCellSeqRef = useRef(0);
+  const blobChunkSeqRef = useRef(0);
+  const blobImageSeqRef = useRef(0);
+  const sidebarDragCleanupRef = useRef<(() => void) | null>(null);
+  const lastFocusedRef = useRef<(CellFocusNotification & { readonly tabId: string; readonly table: RelationRef; readonly tableEditable: boolean }) | null>(null);
 
   const showToast = (level: 'info' | 'warn' | 'error', message: string) => {
     setToast({ level, message });
@@ -207,6 +235,26 @@ export function App() {
       setSidebarWidth(persisted.sidebarWidth || 250);
       setSidebarCollapsed(Boolean(persisted.sidebarCollapsed));
       setQueryHistory([...(persisted.queryHistory ?? [])]);
+      if (persisted.inspectorDock === 'right' || persisted.inspectorDock === 'bottom') {
+        setInspectorDock(persisted.inspectorDock);
+      }
+      if (typeof persisted.inspectorSize === 'number' && Number.isFinite(persisted.inspectorSize)) {
+        if (persisted.inspectorDock === 'bottom') {
+          setInspectorBottomSize(Math.max(160, Math.min(440, persisted.inspectorSize)));
+        } else {
+          setInspectorRightSize(Math.max(280, Math.min(680, persisted.inspectorSize)));
+        }
+      }
+      if (typeof persisted.inspectorLiveFollow === 'boolean') {
+        setInspectorLiveFollow(persisted.inspectorLiveFollow);
+      }
+      if (persisted.tableLayouts && typeof persisted.tableLayouts === 'object') {
+        const restored: Record<string, GridLayoutState> = {};
+        for (const [k, rawLayout] of Object.entries(persisted.tableLayouts)) {
+          restored[k] = restoreGridLayout(rawLayout);
+        }
+        setTableLayouts(restored);
+      }
     }
 
     const unsubInit = bus.onInit((msg) => {
@@ -255,8 +303,25 @@ export function App() {
     };
   }, []);
 
-  // Persist tab/query/sidebar state without retainContextWhenHidden
+  // Keep open inspector editability synchronized with Working Mode changes
   useEffect(() => {
+    setInspectorTarget((prev) => {
+      if (!prev || !prev.table) return prev;
+      const tab = tabs.find((t): t is TableTabState => t.id === prev.tabId && t.kind === 'table');
+      const tableEditable = Boolean(tab?.page?.editable && prev.rowKey !== null);
+      const nextEditable = Boolean(snapshot?.workingMode === 'editing' && tableEditable);
+      const nextUnlock = Boolean(snapshot?.capabilities.writable && snapshot?.workingMode !== 'editing' && tableEditable);
+      if (prev.editable === nextEditable && prev.canUnlockEditing === nextUnlock) return prev;
+      return { ...prev, editable: nextEditable, canUnlockEditing: nextUnlock };
+    });
+  }, [snapshot?.workingMode, snapshot?.capabilities.writable, tabs]);
+
+  // Persist tab/query/sidebar/layout state without retainContextWhenHidden
+  useEffect(() => {
+    const serializedLayouts: Record<string, PersistedTableLayout> = {};
+    for (const [k, layout] of Object.entries(tableLayouts)) {
+      serializedLayouts[k] = serializeGridLayout(layout);
+    }
     const persisted: PersistedWebviewState = {
       activeTabId,
       sidebarWidth,
@@ -268,9 +333,24 @@ export function App() {
         .filter((t): t is TableTabState => t.kind === 'table')
         .map((t) => t.table),
       queryHistory,
+      inspectorDock,
+      inspectorSize: inspectorDock === 'right' ? inspectorRightSize : inspectorBottomSize,
+      inspectorLiveFollow,
+      tableLayouts: serializedLayouts,
     };
     bus.setPersistedState(persisted);
-  }, [activeTabId, sidebarWidth, sidebarCollapsed, tabs, queryHistory]);
+  }, [
+    activeTabId,
+    sidebarWidth,
+    sidebarCollapsed,
+    tabs,
+    queryHistory,
+    inspectorDock,
+    inspectorRightSize,
+    inspectorBottomSize,
+    inspectorLiveFollow,
+    tableLayouts,
+  ]);
 
   const updateTableTabAndReload = (tabId: string, updater: (t: TableTabState) => TableTabState) => {
     setTabs((prev) =>
@@ -408,45 +488,293 @@ export function App() {
     }
   };
 
-  const handleInspectCell = async (column: string, value: CellValue) => {
-    const tag = value !== null && typeof value === 'object' && '$t' in value ? value.$t : null;
-    if (tag === 'text-truncated' && typeof value === 'object' && value && '$t' in value && value.$t === 'text-truncated') {
-      setDrawer({ column, value, loading: true, totalBytes: value.totalBytes });
+  const loadInspectorTarget = async (args: OpenInspectorArgs) => {
+    const cellSeq = ++inspectorCellSeqRef.current;
+    const chunkSeq = ++blobChunkSeqRef.current;
+    const imageSeq = ++blobImageSeqRef.current;
+    setPendingSwitchReq(null);
+    const editable = Boolean(snapshot?.workingMode === 'editing' && args.tableEditable && args.rowKey !== null);
+    const canUnlockEditing = Boolean(
+      snapshot?.capabilities.writable && snapshot?.workingMode !== 'editing' && args.tableEditable && args.rowKey !== null,
+    );
+    const baseTarget: CellInspectionTarget = {
+      tabId: args.tabId,
+      table: args.table,
+      rowKey: args.rowKey,
+      rowIndex: args.rowIndex,
+      column: args.col.name,
+      columnInfo: args.col,
+      value: args.value,
+      editable,
+      canUnlockEditing,
+      loading: false,
+      initialDraftText: args.initialDraftText,
+      startInEditMode: args.startEditing,
+    };
+
+    const val = args.value;
+    const tag = val !== null && typeof val === 'object' && '$t' in val ? val.$t : null;
+
+    if (tag === 'text-truncated' && typeof val === 'object' && val && '$t' in val && val.$t === 'text-truncated') {
+      setInspectorTarget({ ...baseTarget, loading: true, totalBytes: val.totalBytes });
       const res = await bus.request<{ readonly text: string; readonly totalBytes: number }>({
         type: 'cell.get',
-        handle: value.handle,
+        handle: val.handle,
       });
-      setDrawer(
+      if (cellSeq !== inspectorCellSeqRef.current) return;
+      setInspectorTarget(
         res.ok
-          ? { column, value, loading: false, fullText: res.data.text, totalBytes: res.data.totalBytes }
-          : { column, value, loading: false, error: res.error.message },
+          ? { ...baseTarget, loading: false, fullText: res.data.text, totalBytes: res.data.totalBytes }
+          : { ...baseTarget, loading: false, error: res.error.message },
       );
       return;
     }
 
-    if (tag === 'blob' && typeof value === 'object' && value && '$t' in value && value.$t === 'blob') {
-      setDrawer({ column, value, loading: true, totalBytes: value.bytes });
+    if (tag === 'blob' && typeof val === 'object' && val && '$t' in val && val.$t === 'blob') {
+      const sig = detectBlobSignature(val.previewHex);
+      const shouldAutoImage = sig.isPreviewableImage && val.bytes <= IMAGE_AUTO_PREVIEW_MAX_BYTES;
+      const needsManualImage = sig.isPreviewableImage && val.bytes > IMAGE_AUTO_PREVIEW_MAX_BYTES;
+
+      setInspectorTarget({
+        ...baseTarget,
+        loading: true,
+        totalBytes: val.bytes,
+        blobSignature: sig,
+        blobChunkOffset: 0,
+        imageLoading: shouldAutoImage,
+        imageNeedsManualLoad: needsManualImage,
+      });
+
       const res = await bus.request<{ readonly bytesBase64: string; readonly totalBytes: number; readonly offset: number }>({
         type: 'blob.get',
-        ref: value.ref,
+        ref: val.ref,
+        offset: 0,
+        length: BLOB_PREVIEW_CHUNK_BYTES,
       });
-      if (res.ok) {
-        const bytes = base64ToBlobBytes(res.data.bytesBase64);
-        setDrawer({
-          column,
-          value,
+      if (cellSeq !== inspectorCellSeqRef.current || chunkSeq !== blobChunkSeqRef.current) return;
+      if (!res.ok) {
+        setInspectorTarget({
+          ...baseTarget,
           loading: false,
-          totalBytes: res.data.totalBytes,
-          base64Bytes: res.data.bytesBase64,
-          hexDump: bytesToHexDump(bytes),
+          blobSignature: sig,
+          error: res.error.message,
         });
-      } else {
-        setDrawer({ column, value, loading: false, error: res.error.message });
+        return;
+      }
+
+      const bytes = base64ToBlobBytes(res.data.bytesBase64);
+      const utf8Preview = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+      const smallComplete = bytes.byteLength >= res.data.totalBytes;
+
+      setInspectorTarget({
+        ...baseTarget,
+        loading: false,
+        totalBytes: res.data.totalBytes,
+        hexDump: formatHexDump(bytes, 0),
+        utf8Preview,
+        blobSignature: sig,
+        blobChunkOffset: res.data.offset,
+        blobChunkLength: bytes.byteLength,
+        blobChunkLoading: false,
+        base64Bytes: smallComplete ? res.data.bytesBase64 : undefined,
+        imageDataUrl:
+          shouldAutoImage && smallComplete ? `data:${sig.mimeType};base64,${res.data.bytesBase64}` : undefined,
+        imageLoading: shouldAutoImage && !smallComplete,
+        imageNeedsManualLoad: needsManualImage,
+      });
+
+      if (shouldAutoImage && !smallComplete) {
+        const imgRes = await bus.request<{ readonly bytesBase64: string; readonly totalBytes: number; readonly offset: number }>({
+          type: 'blob.get',
+          ref: val.ref,
+        });
+        if (cellSeq !== inspectorCellSeqRef.current || imageSeq !== blobImageSeqRef.current) return;
+        setInspectorTarget((prev) =>
+          prev
+            ? imgRes.ok
+              ? {
+                  ...prev,
+                  base64Bytes: imgRes.data.bytesBase64,
+                  imageDataUrl: `data:${sig.mimeType};base64,${imgRes.data.bytesBase64}`,
+                  imageLoading: false,
+                }
+              : {
+                  ...prev,
+                  imageLoading: false,
+                }
+            : prev,
+        );
       }
       return;
     }
 
-    setDrawer({ column, value, loading: false });
+    setInspectorTarget(baseTarget);
+  };
+
+  const openInspectorArgs = (args: OpenInspectorArgs) => {
+    if (
+      inspectorTarget &&
+      inspectorTarget.tabId === args.tabId &&
+      inspectorTarget.column === args.col.name &&
+      (inspectorTarget.rowKey ?? inspectorTarget.rowIndex) === (args.rowKey ?? args.rowIndex)
+    ) {
+      if ((args.startEditing && !inspectorTarget.startInEditMode) || args.initialDraftText !== undefined) {
+        setInspectorTarget((prev) =>
+          prev
+            ? {
+                ...prev,
+                startInEditMode: args.startEditing ?? prev.startInEditMode,
+                initialDraftText: args.initialDraftText ?? prev.initialDraftText,
+              }
+            : prev,
+        );
+      }
+      return;
+    }
+    if (inspectorTarget !== null && inspectorDirty) {
+      setPendingSwitchReq(args);
+      return;
+    }
+    void loadInspectorTarget(args);
+  };
+
+  const handleToggleInspector = () => {
+    if (inspectorTarget) {
+      setInspectorTarget(null);
+      setPendingSwitchReq(null);
+      setInspectorDirty(false);
+      return;
+    }
+    if (activeTab?.kind !== 'table' || !activeTab.page) return;
+    const focused =
+      lastFocusedRef.current && lastFocusedRef.current.tabId === activeTab.id
+        ? lastFocusedRef.current
+        : null;
+    if (focused) {
+      openInspectorArgs({
+        tabId: activeTab.id,
+        table: activeTab.table,
+        tableEditable: Boolean(activeTab.page.editable),
+        rowIndex: focused.rowIndex,
+        rowKey: focused.rowKey,
+        col: focused.col,
+        value: focused.value,
+      });
+      return;
+    }
+    const row0 = activeTab.page.rows[0];
+    const col0 = activeTab.page.columns[0];
+    if (row0 && col0) {
+      openInspectorArgs({
+        tabId: activeTab.id,
+        table: activeTab.table,
+        tableEditable: Boolean(activeTab.page.editable),
+        rowIndex: 0,
+        rowKey: typeof row0.key === 'string' ? row0.key : null,
+        col: col0,
+        value: row0.cells[col0.name] ?? null,
+      });
+    }
+  };
+
+  const handleCommitInspectorEdit = async (nextInput: CellInput, overrideExpected?: CellValue) => {
+    const targetSnap = inspectorTarget;
+    if (!targetSnap || !targetSnap.table || !targetSnap.rowKey) return;
+    const targetTable = targetSnap.table;
+    const targetRowKey = targetSnap.rowKey;
+    const expected = overrideExpected !== undefined ? overrideExpected : targetSnap.value;
+    const tab = tabs.find((t): t is TableTabState => t.id === targetSnap.tabId && t.kind === 'table');
+
+    setInspectorSaving(true);
+    const res = await bus.request<RowMutationResult>({
+      type: 'row.update',
+      table: targetTable,
+      key: targetRowKey,
+      patches: [{ column: targetSnap.column, expected, next: nextInput }],
+    });
+    setInspectorSaving(false);
+
+    if (res.ok) {
+      setInspectorDirty(false);
+      setLiveMsg('1개 셀 저장됨');
+      if (!res.data.undoable) {
+        showToast('info', `저장 완료 (이 테이블은 ${res.data.undoExcludedReason} 사유로 Undo 대상에서 제외됩니다)`);
+      }
+      if (tab) void fetchTableData(tab);
+
+      if (pendingSwitchReq) {
+        const queued = pendingSwitchReq;
+        setPendingSwitchReq(null);
+        void loadInspectorTarget(queued);
+      } else {
+        const updatedValue = res.data.row.cells[targetSnap.column] ?? (nextInput as CellValue);
+        setInspectorTarget((prev) =>
+          prev
+            ? {
+                ...prev,
+                value: updatedValue,
+                fullText: typeof nextInput === 'string' ? nextInput : undefined,
+                totalBytes: undefined,
+                initialDraftText: undefined,
+                conflictValue: undefined,
+                conflictMessage: undefined,
+                error: undefined,
+              }
+            : prev,
+        );
+      }
+    } else if (res.error.code === 'CONFLICT') {
+      const latestVal = res.error.detail?.currentRow?.cells[targetSnap.column];
+      setPendingSwitchReq(null);
+      if (tab) void fetchTableData(tab);
+      setInspectorTarget((prev) =>
+        prev
+          ? {
+              ...prev,
+              conflictValue: latestVal,
+              conflictMessage: '다른 곳에서 값이 수정되어 충돌이 발생했습니다.',
+            }
+          : prev,
+      );
+      showToast('warn', '다른 곳에서 수정되어 최신 값을 확인해주세요.');
+    } else if (res.error.code !== 'CANCELLED') {
+      showToast('error', res.error.message);
+    }
+  };
+
+  const handleConfirmInspectorSwitch = (action: 'discard' | 'cancel') => {
+    if (action === 'cancel') {
+      setPendingSwitchReq(null);
+      return;
+    }
+    if (action === 'discard' && pendingSwitchReq) {
+      const queued = pendingSwitchReq;
+      setPendingSwitchReq(null);
+      setInspectorDirty(false);
+      void loadInspectorTarget(queued);
+    }
+  };
+
+  const handleResolveInspectorConflict = async () => {
+    if (!inspectorTarget) return;
+    const latestVal = inspectorTarget.conflictValue ?? null;
+    setInspectorDirty(false);
+    await loadInspectorTarget({
+      tabId: inspectorTarget.tabId,
+      table: inspectorTarget.table,
+      tableEditable: inspectorTarget.editable || inspectorTarget.canUnlockEditing,
+      rowIndex: inspectorTarget.rowIndex,
+      rowKey: inspectorTarget.rowKey,
+      col: inspectorTarget.columnInfo ?? {
+        name: inspectorTarget.column,
+        declaredType: 'TEXT',
+        nullable: true,
+        primaryKeyOrder: null,
+        defaultExpr: null,
+      },
+      value: latestVal,
+      startEditing: false,
+    });
   };
 
   const handleExport = async (format: 'csv' | 'json') => {
@@ -476,8 +804,19 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (drawer) setDrawer(null);
-        else if (addRowOpen) setAddRowOpen(false);
+        if ((e.target as HTMLElement | null)?.closest('.cm-editor')) return;
+        if (inspectorTarget && !inspectorDirty) {
+          setInspectorTarget(null);
+          setPendingSwitchReq(null);
+        } else if (addRowOpen) {
+          setAddRowOpen(false);
+        }
+      } else if (e.altKey && e.key.toLowerCase() === 'i') {
+        e.preventDefault();
+        handleToggleInspector();
+      } else if (e.altKey && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        setSidebarCollapsed((c) => !c);
       } else if (e.key === 'F5') {
         e.preventDefault();
         void loadCatalog(true);
@@ -488,7 +827,9 @@ export function App() {
           prev.map((t) => (t.id === activeTab.id && t.kind === 'table' ? { ...t, searchOpen: true } : t)),
         );
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z' && !inlineEdit) {
-        if ((e.target as HTMLElement | null)?.closest('.cm-editor')) return;
+        if ((e.target as HTMLElement | null)?.closest('.cm-editor, input, textarea, [contenteditable="true"]')) {
+          return;
+        }
         e.preventDefault();
         void handleUndo();
       } else if (e.altKey && e.key === 'ArrowRight' && activeTab?.kind === 'table' && activeTab.page?.pagination.hasMore) {
@@ -514,7 +855,35 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeTab, drawer, addRowOpen, inlineEdit]);
+  }, [activeTab, inspectorTarget, inspectorDirty, addRowOpen, inlineEdit]);
+
+  useEffect(() => {
+    return () => {
+      sidebarDragCleanupRef.current?.();
+      sidebarDragCleanupRef.current = null;
+    };
+  }, []);
+
+  const startSidebarResize = (e: MouseEvent) => {
+    e.preventDefault();
+    sidebarDragCleanupRef.current?.();
+    const startX = e.clientX;
+    const startW = sidebarWidth;
+    const onMove = (ev: MouseEvent) => {
+      setSidebarWidth(Math.max(180, Math.min(480, Math.round(startW + (ev.clientX - startX)))));
+    };
+    const cleanup = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      if (sidebarDragCleanupRef.current === cleanup) {
+        sidebarDragCleanupRef.current = null;
+      }
+    };
+    const onUp = () => cleanup();
+    sidebarDragCleanupRef.current = cleanup;
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
 
   if (initError) {
     return (
@@ -532,7 +901,159 @@ export function App() {
   }
 
   const isEditing = snapshot?.workingMode === 'editing';
-  const pendingDrafts = hasPendingUnsentWork(tabs, inlineEdit);
+  const pendingDrafts = hasPendingUnsentWork(tabs, inlineEdit, inspectorDirty);
+
+  const handleLoadBlobChunk = async (nextOffset: number) => {
+    const snap = inspectorTarget;
+    if (!snap) return;
+    const val = snap.value;
+    if (!val || typeof val !== 'object' || !('$t' in val) || val.$t !== 'blob') return;
+
+    const cellSeq = inspectorCellSeqRef.current;
+    const chunkSeq = ++blobChunkSeqRef.current;
+    setInspectorTarget((prev) => (prev ? { ...prev, blobChunkLoading: true } : prev));
+    const res = await bus.request<{ readonly bytesBase64: string; readonly totalBytes: number; readonly offset: number }>({
+      type: 'blob.get',
+      ref: val.ref,
+      offset: Math.max(0, nextOffset),
+      length: BLOB_PREVIEW_CHUNK_BYTES,
+    });
+    if (cellSeq !== inspectorCellSeqRef.current || chunkSeq !== blobChunkSeqRef.current) return;
+    if (res.ok) {
+      const bytes = base64ToBlobBytes(res.data.bytesBase64);
+      const utf8Preview = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+      setInspectorTarget((prev) =>
+        prev
+          ? {
+              ...prev,
+              totalBytes: res.data.totalBytes,
+              hexDump: formatHexDump(bytes, res.data.offset),
+              utf8Preview,
+              blobChunkOffset: res.data.offset,
+              blobChunkLength: bytes.byteLength,
+              blobChunkLoading: false,
+            }
+          : prev,
+      );
+    } else {
+      setInspectorTarget((prev) => (prev ? { ...prev, blobChunkLoading: false } : prev));
+      showToast('error', res.error.message);
+    }
+  };
+
+  const handleLoadBlobImage = async () => {
+    const snap = inspectorTarget;
+    if (!snap) return;
+    const val = snap.value;
+    if (!val || typeof val !== 'object' || !('$t' in val) || val.$t !== 'blob') return;
+    const sig = snap.blobSignature ?? detectBlobSignature(val.previewHex);
+    const cellSeq = inspectorCellSeqRef.current;
+    const imageSeq = ++blobImageSeqRef.current;
+
+    setInspectorTarget((prev) => (prev ? { ...prev, imageLoading: true } : prev));
+    const res = await bus.request<{ readonly bytesBase64: string; readonly totalBytes: number; readonly offset: number }>({
+      type: 'blob.get',
+      ref: val.ref,
+    });
+    if (cellSeq !== inspectorCellSeqRef.current || imageSeq !== blobImageSeqRef.current) return;
+    if (res.ok) {
+      setInspectorTarget((prev) =>
+        prev
+          ? {
+              ...prev,
+              base64Bytes: res.data.bytesBase64,
+              imageDataUrl: `data:${sig.mimeType};base64,${res.data.bytesBase64}`,
+              imageLoading: false,
+              imageNeedsManualLoad: false,
+            }
+          : prev,
+      );
+    } else {
+      setInspectorTarget((prev) => (prev ? { ...prev, imageLoading: false } : prev));
+      showToast('error', res.error.message);
+    }
+  };
+
+  const handleDownloadInspectorBlob = async () => {
+    const snap = inspectorTarget;
+    if (!snap) return;
+    const val = snap.value;
+    if (!val || typeof val !== 'object' || !('$t' in val) || val.$t !== 'blob') return;
+
+    const cellSeq = inspectorCellSeqRef.current;
+    let base64 = snap.base64Bytes;
+    if (base64 === undefined) {
+      setInspectorTarget((prev) => (prev ? { ...prev, blobDownloading: true } : prev));
+      const res = await bus.request<{ readonly bytesBase64: string; readonly totalBytes: number; readonly offset: number }>({
+        type: 'blob.get',
+        ref: val.ref,
+      });
+      if (cellSeq === inspectorCellSeqRef.current) {
+        setInspectorTarget((prev) =>
+          prev
+            ? {
+                ...prev,
+                blobDownloading: false,
+                base64Bytes: res.ok ? res.data.bytesBase64 : prev.base64Bytes,
+              }
+            : prev,
+        );
+      }
+      if (!res.ok) {
+        showToast('error', res.error.message);
+        return;
+      }
+      base64 = res.data.bytesBase64;
+    }
+
+    const bytes = base64ToBlobBytes(base64);
+    const mime = snap.blobSignature?.mimeType ?? 'application/octet-stream';
+    const ext = snap.blobSignature?.extension ?? 'bin';
+    const blob = new Blob([bytes.buffer as ArrayBuffer], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${snap.column}.${ext}`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const renderInspector = () =>
+    inspectorTarget ? (
+      <CellInspector
+        target={inspectorTarget}
+        dock={inspectorDock}
+        sizePx={inspectorDock === 'right' ? inspectorRightSize : inspectorBottomSize}
+        liveFollow={inspectorLiveFollow}
+        pendingSwitchNotice={pendingSwitchReq !== null}
+        saving={inspectorSaving}
+        onClose={() => {
+          setInspectorTarget(null);
+          setPendingSwitchReq(null);
+          setInspectorDirty(false);
+        }}
+        onToggleDock={() => setInspectorDock((d) => (d === 'right' ? 'bottom' : 'right'))}
+        onToggleLiveFollow={() => setInspectorLiveFollow((f) => !f)}
+        onResize={(nextSize) => {
+          if (inspectorDock === 'right') setInspectorRightSize(nextSize);
+          else setInspectorBottomSize(nextSize);
+        }}
+        onDirtyChange={setInspectorDirty}
+        onCommit={(nextInput, overrideExpected) =>
+          void handleCommitInspectorEdit(nextInput, overrideExpected)
+        }
+        onUnlockEditing={() => void toggleWorkingMode()}
+        onCopy={(txt) => {
+          void navigator.clipboard?.writeText(txt);
+          showToast('info', '클립보드에 복사했습니다.');
+        }}
+        onDownloadBlob={() => void handleDownloadInspectorBlob()}
+        onLoadBlobChunk={(offset) => void handleLoadBlobChunk(offset)}
+        onLoadBlobImage={() => void handleLoadBlobImage()}
+        onConfirmSwitch={handleConfirmInspectorSwitch}
+        onResolveConflict={() => void handleResolveInspectorConflict()}
+      />
+    ) : null;
 
   return (
     <div class={`app-shell ${isEditing ? 'is-editing-mode' : ''}`}>
@@ -605,6 +1126,9 @@ export function App() {
               onClick={() => {
                 setExternalChange(null);
                 setInlineEdit(null);
+                setInspectorTarget(null);
+                setInspectorDirty(false);
+                setPendingSwitchReq(null);
                 void loadCatalog(true);
                 if (activeTab?.kind === 'table') void fetchTableData(activeTab);
               }}
@@ -630,6 +1154,7 @@ export function App() {
       {/* Main Split Body */}
       <div class="workspace-body">
         {!sidebarCollapsed ? (
+          <>
           <div class="sidebar-pane" style={{ width: `${sidebarWidth}px` }}>
             <SchemaTree
               catalog={catalog}
@@ -669,6 +1194,15 @@ export function App() {
               }}
             />
           </div>
+          <div
+            class="pane-splitter pane-splitter-vertical"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="사이드바 너비 조절"
+            title="드래그하여 사이드바 너비 조절 (Alt+B: 접기)"
+            onMouseDown={startSidebarResize}
+          />
+        </>
         ) : null}
 
         <main class="main-pane">
@@ -711,6 +1245,7 @@ export function App() {
           <div class="tab-content">
             {activeTab?.kind === 'table' ? (
               <DataGrid
+                key={activeTab.id}
                 tabId={activeTab.id}
                 page={activeTab.page}
                 loading={activeTab.loading}
@@ -723,6 +1258,17 @@ export function App() {
                 searchText={activeTab.searchText}
                 searchOpen={activeTab.searchOpen}
                 inlineEdit={inlineEdit}
+                layout={tableLayouts[activeTab.id] ?? createGridLayout()}
+                onLayoutChange={(nextLayout) =>
+                  setTableLayouts((prev) => ({ ...prev, [activeTab.id]: nextLayout }))
+                }
+                inspectorOpen={inspectorTarget !== null}
+                inspectedCellKey={
+                  inspectorTarget
+                    ? `${inspectorTarget.tabId}|${inspectorTarget.rowKey ?? inspectorTarget.rowIndex}|${inspectorTarget.column}`
+                    : null
+                }
+                onToggleInspector={handleToggleInspector}
                 onToggleSort={(col) =>
                   updateTableTabAndReload(activeTab.id, (t) => {
                     const cur = t.sort.find((s) => s.column === col);
@@ -809,7 +1355,39 @@ export function App() {
                 onSetNullCell={(rowKey, colName, expected) =>
                   void handleSetNullCell(activeTab, rowKey, colName, expected)
                 }
-                onInspectCell={(col, val) => void handleInspectCell(col, val)}
+                onOpenCellInspector={(req) =>
+                  openInspectorArgs({
+                    tabId: activeTab.id,
+                    table: activeTab.table,
+                    tableEditable: Boolean(activeTab.page?.editable),
+                    rowIndex: req.rowIndex,
+                    rowKey: req.rowKey,
+                    col: req.col,
+                    value: req.value,
+                    startEditing: req.startEditing,
+                    initialDraftText: req.initialDraftText,
+                  })
+                }
+                onFocusCellChange={(focus) => {
+                  lastFocusedRef.current = {
+                    ...focus,
+                    tabId: activeTab.id,
+                    table: activeTab.table,
+                    tableEditable: Boolean(activeTab.page?.editable),
+                  };
+                  if (inspectorTarget && inspectorLiveFollow) {
+                    openInspectorArgs({
+                      tabId: activeTab.id,
+                      table: activeTab.table,
+                      tableEditable: Boolean(activeTab.page?.editable),
+                      rowIndex: focus.rowIndex,
+                      rowKey: focus.rowKey,
+                      col: focus.col,
+                      value: focus.value,
+                      startEditing: false,
+                    });
+                  }
+                }}
                 onCopyText={(txt) => {
                   void navigator.clipboard?.writeText(txt);
                   showToast('info', '클립보드에 복사했습니다.');
@@ -850,7 +1428,22 @@ export function App() {
                 onRunSql={(sql) => void handleRunSql(activeTab.id, sql)}
                 onCancelRun={(reqId) => void bus.cancel(reqId)}
                 onExportSql={(fmt) => void handleExport(fmt)}
-                onInspectCell={(col, val) => void handleInspectCell(col, val)}
+                onInspectCell={(colName, val, rowIdx) =>
+                  openInspectorArgs({
+                    tabId: activeTab.id,
+                    tableEditable: false,
+                    rowIndex: rowIdx,
+                    rowKey: null,
+                    col: {
+                      name: colName,
+                      declaredType: 'ANY',
+                      nullable: true,
+                      primaryKeyOrder: null,
+                      defaultExpr: null,
+                    },
+                    value: val,
+                  })
+                }
               />
             ) : (
               <div class="grid-empty-state">
@@ -858,6 +1451,8 @@ export function App() {
               </div>
             )}
           </div>
+
+          {inspectorDock === 'bottom' ? renderInspector() : null}
 
           {/* Bottom Status & Pagination Bar */}
           {activeTab?.kind === 'table' ? (
@@ -955,27 +1550,7 @@ export function App() {
           ) : null}
         </main>
 
-        {drawer ? (
-          <CellDrawer
-            inspection={drawer}
-            onClose={() => setDrawer(null)}
-            onCopy={(txt) => {
-              void navigator.clipboard?.writeText(txt);
-              showToast('info', '클립보드에 복사했습니다.');
-            }}
-            onDownloadBlob={() => {
-              if (!drawer.base64Bytes) return;
-              const bytes = base64ToBlobBytes(drawer.base64Bytes);
-              const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'application/octet-stream' });
-              const url = URL.createObjectURL(blob);
-              const a = document.createElement('a');
-              a.href = url;
-              a.download = `${drawer.column}.bin`;
-              a.click();
-              URL.revokeObjectURL(url);
-            }}
-          />
-        ) : null}
+        {inspectorDock === 'right' ? renderInspector() : null}
       </div>
 
       {addRowOpen && activeTab?.kind === 'table' && activeTab.page?.editable ? (

@@ -10,6 +10,7 @@ import { parentPort } from 'node:worker_threads';
 import {
   buildSqliteCatalog,
   buildSqliteTableDetail,
+  estimateSqliteTableRows,
   quoteSqliteIdent,
   type SqliteRawExecutor,
 } from '../../core/internal/sqliteIntrospector';
@@ -569,30 +570,7 @@ function openNodeWasmEngine(
 }
 
 function estimateSqliteRowCount(exec: SqliteRawExecutor, ref: RelationRef): number | null {
-  const schema = ref.schema ?? 'main';
-  try {
-    const stat = exec.all<Record<string, unknown>>(
-      `SELECT stat FROM ${quoteSqliteIdent(schema)}.sqlite_stat1 WHERE tbl = ? LIMIT 1`,
-      [ref.name],
-    );
-    if (stat[0] && typeof stat[0].stat === 'string') {
-      const num = Number(stat[0].stat.split(/\s+/)[0]);
-      if (Number.isFinite(num)) return num;
-    }
-  } catch {
-    // sqlite_stat1 absent
-  }
-  try {
-    const maxRow = exec.all<Record<string, unknown>>(
-      `SELECT COALESCE(MAX("rowid"), 0) AS est FROM ${quoteSqliteIdent(schema)}.${quoteSqliteIdent(ref.name)}`,
-    );
-    const val = maxRow[0]?.est;
-    if (typeof val === 'bigint') return Number(val);
-    if (typeof val === 'number') return val;
-  } catch {
-    // WITHOUT ROWID or view
-  }
-  return null;
+  return estimateSqliteTableRows(exec, ref.schema ?? 'main', ref.name);
 }
 
 let active: ActiveEngine | null = null;

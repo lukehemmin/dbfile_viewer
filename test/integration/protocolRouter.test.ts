@@ -103,6 +103,23 @@ describe('ProtocolRouter seam', () => {
           expect(got.byteLength).toBe(blobBytes.byteLength);
           expect(got.subarray(0, 16)).toEqual(Buffer.from(blobBytes.subarray(0, 16)));
         }
+
+        const badOffsetRes = await routeProtocolMessage(session, {
+          id: 501,
+          type: 'blob.get',
+          ref: blobVal.ref,
+          offset: 1.5,
+        });
+        expect(badOffsetRes).toMatchObject({ id: 501, ok: false, error: { code: 'INVALID_REQUEST' } });
+
+        const badLengthRes = await routeProtocolMessage(session, {
+          id: 502,
+          type: 'blob.get',
+          ref: blobVal.ref,
+          offset: 0,
+          length: -1,
+        });
+        expect(badLengthRes).toMatchObject({ id: 502, ok: false, error: { code: 'INVALID_REQUEST' } });
       }
 
       // Blocked write while read-only

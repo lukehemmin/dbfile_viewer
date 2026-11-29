@@ -80,6 +80,75 @@ function asStr(val: unknown, fallback = ''): string {
   return typeof val === 'string' ? val : fallback;
 }
 
+const SHADOW_TABLE_SUFFIX_RE = /_(data|idx|content|docsize|config|node|parent|rowid)$/i;
+const BOUNDED_ROW_PROBE_LIMIT = 10_000;
+const MAX_SAFE_ROWID_ESTIMATE = 1_000_000_000;
+
+/**
+ * Estimates SQLite relation row count safely without falling into FTS5 shadow
+ * bit-packed rowids or sparse snowflake INTEGER PRIMARY KEY distortion.
+ */
+export function estimateSqliteTableRows(
+  exec: SqliteRawExecutor,
+  schema: string,
+  name: string,
+  opts?: {
+    readonly statMap?: ReadonlyMap<string, number>;
+    readonly withoutRowId?: boolean;
+  },
+): number | null {
+  const quotedSchema = quoteSqliteIdent(schema);
+  const quotedTable = quoteSqliteIdent(name);
+
+  try {
+    const probe = exec.all<Record<string, unknown>>(
+      `SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM ${quotedSchema}.${quotedTable} LIMIT ${BOUNDED_ROW_PROBE_LIMIT + 1})`,
+    );
+    const cnt = asInt(probe[0]?.cnt);
+    if (Number.isFinite(cnt) && cnt <= BOUNDED_ROW_PROBE_LIMIT) {
+      return cnt;
+    }
+  } catch {
+    // Broken view / missing shadow module — fall through gracefully
+  }
+
+  const statFromMap = opts?.statMap?.get(name);
+  if (typeof statFromMap === 'number' && Number.isFinite(statFromMap)) {
+    return statFromMap;
+  }
+
+  try {
+    const stat = exec.all<Record<string, unknown>>(
+      `SELECT stat FROM ${quotedSchema}.sqlite_stat1 WHERE tbl = ? LIMIT 1`,
+      [name],
+    );
+    if (stat[0] && typeof stat[0].stat === 'string') {
+      const parsed = Number(stat[0].stat.split(/\s+/)[0]);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  } catch {
+    // sqlite_stat1 absent
+  }
+
+  if (opts?.withoutRowId || SHADOW_TABLE_SUFFIX_RE.test(name)) {
+    return null;
+  }
+
+  try {
+    const maxRow = exec.all<Record<string, unknown>>(
+      `SELECT COALESCE(MAX("rowid"), 0) AS est FROM ${quotedSchema}.${quotedTable}`,
+    );
+    const val = maxRow[0]?.est;
+    const est = typeof val === 'bigint' ? Number(val) : typeof val === 'number' ? val : Number.NaN;
+    if (!Number.isFinite(est) || est < 0 || est > MAX_SAFE_ROWID_ESTIMATE) {
+      return null;
+    }
+    return est;
+  } catch {
+    return null;
+  }
+}
+
 /** Reads catalog tree for SQLite (main + any future schema) using unified introspection. */
 export function buildSqliteCatalog(exec: SqliteRawExecutor): readonly CatalogNode[] {
   const masterRows = exec.all<Record<string, unknown>>(
@@ -128,19 +197,10 @@ export function buildSqliteCatalog(exec: SqliteRawExecutor): readonly CatalogNod
       readOnlyReason = 'virtual-table';
     }
 
-    let estimatedRows: number | null = statMap.get(name) ?? null;
-    if (estimatedRows === null && kind === 'table' && !withoutRowId) {
-      try {
-        const maxRow = exec.all<Record<string, unknown>>(
-          `SELECT COALESCE(MAX("rowid"), 0) AS est FROM "main".${quoteSqliteIdent(name)}`,
-        );
-        const rawEst = maxRow[0]?.est;
-        const num = asInt(rawEst);
-        estimatedRows = Number.isFinite(num) ? num : null;
-      } catch {
-        estimatedRows = null;
-      }
-    }
+    const estimatedRows =
+      kind === 'table'
+        ? estimateSqliteTableRows(exec, 'main', name, { statMap, withoutRowId })
+        : null;
 
     return {
       kind,

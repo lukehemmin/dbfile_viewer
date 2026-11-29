@@ -365,6 +365,7 @@ export function buildKeyPredicate(
   dialect: SqlDialectSpec,
   decodedKey: DecodedRowKey,
   detail: TableDetail,
+  paramStart = 1,
 ): { readonly sql: string; readonly params: readonly DriverParam[] } {
   const clauses: string[] = [];
   const params: DriverParam[] = [];
@@ -374,7 +375,7 @@ export function buildKeyPredicate(
     if (colName !== 'rowid') {
       validateColumn(detail, colName);
     }
-    clauses.push(`${dialect.quoteIdent(colName)} = ?`);
+    clauses.push(`${dialect.quoteIdent(colName)} = ${dialect.placeholder(paramStart + i)}`);
     params.push(keyScalarToDriverParam(scalar));
   }
   return { sql: clauses.join(' AND '), params };
@@ -394,6 +395,65 @@ export function compileSelectRowByKey(
   const keyWhere = buildKeyPredicate(dialect, decodedKey, detail);
   return {
     sql: `SELECT ${selectCols.join(', ')} FROM ${dialect.formatRelation(detail.ref)} WHERE ${keyWhere.sql}`,
+    params: keyWhere.params,
+  };
+}
+
+/**
+ * Selects a byte-range slice of a BLOB cell together with total byte length so
+ * multi-megabyte BLOBs can be inspected chunk-by-chunk without loading full rows.
+ */
+export function compileSelectBlobSliceByKey(
+  dialect: SqlDialectSpec,
+  detail: TableDetail,
+  decodedKey: DecodedRowKey,
+  column: string,
+  offset: number,
+  length?: number,
+): CompiledSql {
+  const col = validateColumn(detail, column);
+  const qCol = dialect.quoteIdent(col.name);
+  const safeOffset = Number.isSafeInteger(offset) && offset >= 0 ? offset : 0;
+  const safeLength =
+    length !== undefined && Number.isSafeInteger(length) && length >= 0 ? length : undefined;
+  const qChunkAlias = dialect.quoteIdent('__dbv_chunk');
+  const qLenAlias = dialect.quoteIdent('__dbv_len');
+  const lenExpr = dialect.id === 'mysql' ? `OCTET_LENGTH(${qCol})` : `LENGTH(${qCol})`;
+
+  if (safeLength !== undefined) {
+    const p1 = dialect.placeholder(1);
+    const p2 = dialect.placeholder(2);
+    const keyWhere = buildKeyPredicate(dialect, decodedKey, detail, 3);
+    const sliceExpr =
+      dialect.id === 'postgres'
+        ? `SUBSTRING(${qCol} FROM ${p1} FOR ${p2})`
+        : dialect.id === 'mysql'
+          ? `SUBSTRING(${qCol}, ${p1}, ${p2})`
+          : `SUBSTR(${qCol}, ${p1}, ${p2})`;
+    return {
+      sql: `SELECT ${sliceExpr} AS ${qChunkAlias}, ${lenExpr} AS ${qLenAlias} FROM ${dialect.formatRelation(detail.ref)} WHERE ${keyWhere.sql}`,
+      params: [BigInt(safeOffset + 1), BigInt(safeLength), ...keyWhere.params],
+    };
+  }
+
+  if (safeOffset > 0) {
+    const p1 = dialect.placeholder(1);
+    const keyWhere = buildKeyPredicate(dialect, decodedKey, detail, 2);
+    const sliceExpr =
+      dialect.id === 'postgres'
+        ? `SUBSTRING(${qCol} FROM ${p1})`
+        : dialect.id === 'mysql'
+          ? `SUBSTRING(${qCol}, ${p1})`
+          : `SUBSTR(${qCol}, ${p1})`;
+    return {
+      sql: `SELECT ${sliceExpr} AS ${qChunkAlias}, ${lenExpr} AS ${qLenAlias} FROM ${dialect.formatRelation(detail.ref)} WHERE ${keyWhere.sql}`,
+      params: [BigInt(safeOffset + 1), ...keyWhere.params],
+    };
+  }
+
+  const keyWhere = buildKeyPredicate(dialect, decodedKey, detail, 1);
+  return {
+    sql: `SELECT ${qCol} AS ${qChunkAlias}, ${lenExpr} AS ${qLenAlias} FROM ${dialect.formatRelation(detail.ref)} WHERE ${keyWhere.sql}`,
     params: keyWhere.params,
   };
 }

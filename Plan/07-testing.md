@@ -57,10 +57,11 @@
 - [ ] `WebWasmSqliteDriver`: 50MB 초과 시 경고 + 읽기 전용 안내, `sqlite3_deserialize`/`export` 왕복 정확
 
 ### 그리드 UX, 통합 셀 편집기 및 추정 보정 (v1.1 — [11-grid-ux-and-cell-editor.md](./11-grid-ux-and-cell-editor.md))
-- [ ] `GridLayoutModel`: 열 드래그 클램핑, CJK 가중 Auto-fit, `Compact`/`Normal`/`Wrap` 행 높이, prefix-sum 이진 탐색 가상 윈도우
-- [ ] `resolveEditSurface` & `CellInspector`: 개행(`\n`)/장문(>80자)/JSON/`text-truncated` 더블클릭 시 단일행 `<input>` 대신 `CellInspector` 오픈 및 `>4KB` 로드 전 편집 잠금
+- [ ] `GridLayoutModel`: 열 드래그 클램핑, CJK 가중 Auto-fit, `Compact`/`Normal`/`Wrap` 행 높이, `precomputeGridMetrics`(`Int32Array`) + `sliceVirtualWindow` 이진 탐색
+- [ ] `resolveEditSurface` & `CellInspector`: 개행(`\n`)/장문(>80자)/JSON/`text-truncated` 더블클릭 시 단일행 `<input>` 대신 `CellInspector` 오픈, `>4KB` 로드 완료 후 에디터 마운트, `NULL` 메타(`NULL` 표시), `Space` 토글 닫기, `Ctrl+Z` 입력창 가드
 - [ ] `dirty` 상태 전환 가드 및 `hasPendingUnsentWork` (`CellInspector` 미저장 초안 포함 시 **External Change** 경고 배너)
-- [ ] SQLite FTS5 섀도 테이블(`*_data`)·희소 `rowid`에서 `estimateSqliteTableRows`가 과대 추정 없이 실제 행 수(또는 `null` 후 `COUNT(*)`) 반환
+- [ ] 대용량 BLOB 4KB 슬라이스(`offset > 0` 및 `length` 생략 포함), `ProtocolRouter`/`getBlob` 소수·`NaN`·음수 `INVALID_REQUEST` 거부, `<=5MB`/`>5MB` 이미지 자동·수동 미리보기
+- [ ] SQLite FTS5 섀도 테이블(`*_data`)·음수/희소 `rowid`에서 `estimateSqliteTableRows`가 과대 추정·음수 반환 없이 실제 행 수(또는 `null` 후 `COUNT(*)`) 반환
 
 ## 4. CI (GitHub Actions)
 

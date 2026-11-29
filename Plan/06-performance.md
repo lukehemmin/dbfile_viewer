@@ -25,7 +25,7 @@
 
 ## 3. 가상 스크롤 (Webview Preact)
 
-- **v1 기본 / v1.1 가변 레이아웃**: 페이지당 `<= 500`행 불변식 위에서 v1의 24px 고정 계산을 v1.1 **`GridLayoutModel` prefix-sum(`rowOffsets`, `colOffsets`) + `O(log N)` 이진 탐색**으로 확장한다([ADR-0006](../docs/adr/0006-variable-grid-layout-and-unified-cell-inspector.md)). 행 밀도 프리셋(`Compact 24px` / `Normal 36px` / `Wrap`)과 열·행 드래그 리사이즈 중에도 계산 비용 `< 0.1ms`를 유지한다.
+- **v1 기본 / v1.1 가변 레이아웃**: 페이지당 `<= 500`행 불변식 위에서 v1의 24px 고정 계산을 v1.1 **`GridLayoutModel` `precomputeGridMetrics`(`Int32Array` `rowTopOffsets`/`colLeftOffsets`) + `sliceVirtualWindow` (`O(log N)` 이진 탐색)** 분리 구조로 확장한다([ADR-0006](../docs/adr/0006-variable-grid-layout-and-unified-cell-inspector.md)). 스크롤 틱마다 wrap 높이 재계산 없이 `< 0.1ms`로 가시 영역만 슬라이싱한다.
 - DOM에는 **화면 표시 영역 + 위아래 20행**만 유지한다(약 60~80행).
 - 컬럼이 30개를 넘으면 가로 가상화(보이는 컬럼 ±5)를 적용한다.
 - 셀 값은 Preact 텍스트 노드로만 렌더링하고 HTML 파싱(`dangerouslySetInnerHTML`)을 금지해 XSS와 레이아웃 재계산을 동시에 막는다.
@@ -34,7 +34,7 @@
 
 - 단일 응답 최대 **500행**(`dbfile.maxRowsPerMessage` 상한 500 고정 클램핑).
 - 긴 `TEXT`는 **워커/드라이버 계층에서 먼저 4KB(UTF-8 기준)로 절단**해 `CellHandle`과 함께 전송한다. 전문 조회·편집은 통합 `CellInspector`에서 `cell.get`으로 요청한 뒤 활성화한다.
-- `BLOB`은 본문을 전송하지 않고 32바이트 hex 미리보기 + `BlobRef`만 전달한다. 다운로드/hex 전체 보기는 `blob.get`으로 요청한다.
+- `BLOB`은 본문을 전송하지 않고 32바이트 hex 미리보기 + `BlobRef`만 전달한다. 인스펙터 `Hex`/`UTF-8` 뷰는 `compileSelectBlobSliceByKey`(`SUBSTR`/`SUBSTRING` + `LENGTH`) 기반 **4KB 바이트 범위 청크**로 페이징하고, 매직 헤더 이미지 `<= 5 MB`는 자동 미리보기(`> 5 MB`는 수동 로드), 전체 바이너리는 `BLOB 다운로드` 시점에만 온디맨드로 수신한다.
 
 ## 5. Worker 격리 (M1부터 적용)
 

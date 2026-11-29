@@ -11,6 +11,7 @@ import { shapeRawValueForDriver } from '../../core/internal/resultSerializer';
 import {
   buildSqliteCatalog,
   buildSqliteTableDetail,
+  estimateSqliteTableRows,
   quoteSqliteIdent,
   type SqliteRawExecutor,
 } from '../../core/internal/sqliteIntrospector';
@@ -251,31 +252,7 @@ class WebWasmSqliteDriver implements DatabaseDriver {
   }
 
   private estimateRowCount(table: RelationRef): number | null {
-    const exec = this.rawExecutor();
-    const schema = table.schema ?? 'main';
-    try {
-      const stat = exec.all<Record<string, unknown>>(
-        `SELECT stat FROM ${quoteSqliteIdent(schema)}.sqlite_stat1 WHERE tbl = ? LIMIT 1`,
-        [table.name],
-      );
-      if (stat[0] && typeof stat[0].stat === 'string') {
-        const parsed = Number(stat[0].stat.split(/\s+/)[0]);
-        if (Number.isFinite(parsed)) return parsed;
-      }
-    } catch {
-      // Ignore
-    }
-    try {
-      const maxRow = exec.all<Record<string, unknown>>(
-        `SELECT COALESCE(MAX("rowid"), 0) AS est FROM ${quoteSqliteIdent(schema)}.${quoteSqliteIdent(table.name)}`,
-      );
-      const val = maxRow[0]?.est;
-      if (typeof val === 'bigint') return Number(val);
-      if (typeof val === 'number') return val;
-    } catch {
-      // Ignore
-    }
-    return null;
+    return estimateSqliteTableRows(this.rawExecutor(), table.schema ?? 'main', table.name);
   }
 
   private async reloadFromVirtualFs(): Promise<{

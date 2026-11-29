@@ -43,7 +43,7 @@ Webview UI는 **Preact(~4KB, `esbuild` JSX) + 직접 구현 가상 스크롤(v1 
 ## 3. 확인 UI 분리 원칙 (보안 경계)
 
 - **Extension Host 네이티브 모달 (`ConfirmationPort`)**: 편집 잠금 해제, 100MB 초과 DB 백업 3지선다(`백업 후 계속`/`건너뛰기`/`취소`), `WHERE` 없는 DML, `DROP`(테이블명 타이핑 확인), >1,000행 영향, Undo 확인은 Webview가 아닌 **VS Code 네이티브 모달(`showWarningMessage`, `showInputBox`)**로만 확인한다.
-- **Webview 오버레이/폼**: 셀 상세 Drawer, `+ 행 추가` 폼, 컬럼 필터 팝오버, CSV/JSON 내보내기 옵션.
+- **Webview 오버레이/폼**: 통합 `CellInspector`(모든 셀 조회·멀티라인 편집·4KB 청크 BLOB 뷰어·5MB 이하 이미지 자동 미리보기), `+ 행 추가` 폼, 컬럼 필터 팝오버, CSV/JSON 내보내기 옵션.
 
 ## 4. 인터랙션
 
@@ -84,7 +84,7 @@ Webview UI는 **Preact(~4KB, `esbuild` JSX) + 직접 구현 가상 스크롤(v1 
 | `Space` / `Shift+Enter` | 선택 셀 `CellInspector` 열기 (`Shift+Enter`는 즉시 편집 포커스) |
 | `Alt+I` / `Alt+B` | 셀 인스펙터 토글 / 좌측 스키마 사이드바 접기·펼치기 |
 | `F5` (webview 내) | 현재 테이블 및 스키마 새로고침 |
-| `Ctrl+Z` / `Cmd+Z` | 셀 인라인/CodeMirror 편집 중이면 입력 취소, 아니면 `edit.undo` 요청(Host 확인 후 적용) |
+| `Ctrl+Z` / `Cmd+Z` | 셀 인라인·`<input>`/`<textarea>`·CodeMirror 편집 포커스 중이면 입력 자체 Undo 우선, 그 외에는 `edit.undo` 요청(Host 확인 후 적용) |
 | `Ctrl+Shift+C` / `Cmd+Shift+C` | 선택 셀 값 복사 |
 | `Ctrl+F` / `Cmd+F` (webview 내) | 현재 페이지 그리드 내 텍스트 검색 |
 | `Alt+←` / `Alt+→` | 이전 / 다음 페이지 이동 |

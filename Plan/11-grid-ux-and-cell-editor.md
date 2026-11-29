@@ -11,7 +11,7 @@
 | 1 | 긴 문자열(`permalink`, `title`)이 `…` 없이 글자 중간에서 뚝 끊김 | [DataGrid.tsx](../src/webview/views/DataGrid.tsx#L19-L23) 고정 `APPROX_COL_WIDTH = 160` + [styles.css](../src/webview/styles.css#L372-L385) flex 자식 `.cell-text`의 `min-width: 0; overflow: hidden; text-overflow: ellipsis` 누락 | 가려진 부분이 있는지 구분 어렵고, 마우스 드래그로도 보이지 않는 구간을 읽거나 선택할 수 없음 |
 | 2 | 짧은 정수 컬럼(`id`)과 긴 텍스트 컬럼이 모두 동일 폭(160px), 행 높이도 24px 고정 | [DataGrid.tsx](../src/webview/views/DataGrid.tsx#L462) 단일 `ROW_HEIGHT = 24`, 열/행 리사이즈 상태 모델 부재 | 원하는 대로 열·행을 넓히거나 줄여볼 수 없고 멀티라인 행을 펼쳐 보기 불가 |
 | 3 | 인라인 편집 시 좁은 셀 폭에 갇히고 멀티라인 입력 불가 | [DataGrid.tsx](../src/webview/views/DataGrid.tsx#L517-L542) 단일행 `<input type="text">`만 사용 | 긴 문장·JSON·멀티라인 텍스트 편집이 불편하며 **줄바꿈(`\n`) 포함 셀 더블클릭 시 개행 손실 위험** |
-| 4 | 상세 패널이 4KB 초과 `text-truncated`·`BLOB` 전용 및 읽기 전용 | [CellDrawer.tsx](../src/webview/views/CellDrawer.tsx)가 일반 텍스트 편집과 4KB 이하 텍스트 상세 조회를 지원하지 않음 | 일반 길이(50~4,000자) 문자열을 넓은 창에서 선택·복사·수정할 수 없음 |
+| 4 | 상세 패널이 4KB 초과 `text-truncated`·`BLOB` 전용 및 읽기 전용 | 기존 `CellDrawer.tsx`(현 [CellInspector.tsx](../src/webview/views/CellInspector.tsx)로 대체)가 일반 텍스트 편집과 4KB 이하 텍스트 상세 조회를 지원하지 않았음 | 일반 길이(50~4,000자) 문자열을 넓은 창에서 선택·복사·수정할 수 없음 |
 | 5 | 좌측 긴 테이블명(`search_vector_embeddings_vector_chu`) 절단 및 FTS5 `search_index_data ~1,236,950,581,261` 왜곡 | [App.tsx](../src/webview/views/App.tsx#L69-L70)의 `sidebarWidth` 리사이저 핸들 미구현 + [sqliteIntrospector.ts](../src/core/internal/sqliteIntrospector.ts#L131-L143)·[sqliteWorker.ts](../src/drivers/sqlite/sqliteWorker.ts#L571-L596)·[webWasmSqliteDriver.ts](../src/drivers/sqlite/webWasmSqliteDriver.ts#L253-L279) 중복 `MAX("rowid")` 추정 | 사이드바 폭 조절 불가 및 FTS5 비트패킹 블록 ID가 1.2조 행으로 오인 표시됨 |
 
 ---
@@ -62,14 +62,24 @@
   - 인스펙터가 열려 있을 때 그리드에서 다른 셀을 클릭하거나 방향키로 이동하면 인스펙터 내용이 실시간으로 따라온다.
   - **미저장 초안 보호**: 인스펙터에서 값을 수정 중(`dirty === true`)인데 다른 셀로 이동하려 하면 자동 덮어쓰기를 막고 상단에 *"저장하지 않은 변경이 있습니다 — [저장 후 이동] [변경 버리고 이동] [계속 편집]"* 인라인 확인 바를 띄운다. (`핀 고정` 토글로 추적 일시 중지도 가능)
 - **타입별 뷰어 & 포맷터**:
-  - **일반/멀티라인 텍스트**: 전체 드래그 선택·복사 지원, `Word Wrap` 토글, 상단 메타 바에 `줄 수 · 문자 수 · UTF-8 바이트 수` 실시간 표시.
+  - **일반/멀티라인 텍스트**: 전체 드래그 선택·복사 지원, `Word Wrap` 토글, 상단 메타 바에 `줄 수 · 문자 수 · UTF-8 바이트 수`를 **실시간(`analysis.utf8Bytes`)** 으로 표시한다(NULL 상태일 때는 `4자 · 4 B` 대신 **`NULL`** 로 표시).
   - **JSON 자동 감지**: 값이 `{` 또는 `[`로 시작해 `JSON.parse`에 성공하면 자동으로 **`Raw` ↔ `Pretty JSON`** 보기 탭과(편집 중) `포맷(Pretty)` / `압축(Minify)` 버튼을 활성화한다. 편집 중 JSON 문법 오류가 나면 실시간 오류 배지를 보여주되 `TEXT` 컬럼 특성상 사용자가 원하면 그대로 저장할 수 있다.
-  - **숫자 / `BigInt` / `NaN` / `±Infinity` / `NULL`**: 정확한 문자열 원문 표시·복사 및 `NULL` 토글 지원.
-  - **`BLOB`**: 기존 16진수 덤프에 `UTF-8 미리보기` 전환 탭을 추가하고, 기존 `BLOB 다운로드` 기능을 그대로 유지한다.
+  - **숫자 / `BigInt` / `NaN` / `±Infinity` / `NULL`**: 정확한 문자열 원문 표시·복사 및 `NULL` 초안 토글 지원.
+  - **`BLOB`**: §2.4.1의 4KB 바이트 범위 청크 뷰어 및 이미지 자동 미리보기 규약을 따른다.
 - **CodeMirror 6 재사용 멀티라인 편집**:
   - `Working Mode === 'editing'`이고 편집 가능한 **Table**이면 인스펙터 내부가 바로 편집 가능한 **CodeMirror 6** 에디터로 동작한다(`read-only`일 때는 읽기 전용 뷰어 + 상단 `편집 잠금 해제` 유도 버튼 표시).
-  - 에디터 내 **`Enter`**는 줄바꿈, **`Ctrl+Enter` / `Cmd+Enter`**는 즉시 커밋(`row.update`), **`Esc`**는 초안 취소, **`∅ NULL`** 버튼은 `NULL` 설정 커밋을 수행한다.
-  - `> 4KB` 절단 셀(`text-truncated`)은 인스펙터가 열리자마자 `cell.get`으로 전문을 로드한다. **로딩 완료 전에는 편집 입력을 잠그고** 스켈레톤 상태를 표시해 잘린 문자열로 덮어쓰는 사고를 막는다.
+  - 에디터 내 **`Enter`**는 줄바꿈, **`Ctrl+Enter` / `Cmd+Enter`**는 즉시 커밋(`row.update`), **`Esc`**는 초안 취소, **`∅ NULL`** 버튼은 **초안 NULL 상태 토글**(이후 `저장 (Ctrl+Enter)` 로 커밋)을 수행한다.
+  - `> 4KB` 절단 셀(`text-truncated`)은 인스펙터가 열리자마자 `cell.get`으로 전문을 로드한다. **로드 완료(`!loading`) 후에만 `EditorView` 를 마운트**해(미리보기 문자열이 `cmHistory`에 오염되는 것을 방지) 잘린 문자열로 덮어쓰는 사고를 막는다.
+
+#### 2.4.1 대용량 BLOB 안전 조회 & 이미지 자동 미리보기
+
+수 MB 이상 큰 `BLOB` 을 클릭할 때 전체 바이트 로드·Hex 문자열 렌더링으로 UI가 멈추지 않도록 아래 계약을 적용한다.
+
+- **4KB 바이트 범위 청크 조회**: `DatabaseSession.getBlob`은 `compileSelectBlobSliceByKey`(방언별 `SUBSTR`/`SUBSTRING` + `LENGTH`)를 사용해 요청한 `[offset, offset + length)` 슬라이스만 읽는다(`offset > 0`이고 `length` 생략 시에도 끝까지 정확히 슬라이싱).
+- **경계 입력 검증**: `ProtocolRouter`와 `DatabaseSession.getBlob`은 `offset` · `length` 가 0 이상의 안전한 정수(`Number.isSafeInteger(v) && v >= 0`)인지 검증하며 소수/`NaN`/`Infinity`/음수는 `INVALID_REQUEST`로 거부한다.
+- **독립 요청 시퀀스 가드**: 인스펙터 셀 전환(`cellSeq`), 4KB 청크 페이지 이동(`chunkSeq`), 이미지 로드(`imageSeq`)를 서로 다른 시퀀스 카운터로 분리해 청크 페이지 이동이 진행 중인 이미지 로드를 취소시켜 `imageLoading` 이 고착되지 않도록 한다.
+- **매직 헤더 시그니처 판별 & 이미지 미리보기**: 그리드 `previewHex`(앞 32바이트)로 `PNG`/`JPEG`/`GIF`/`WebP`/`BMP`/`ICO`(미리보기 가능 이미지) 및 `PDF`/`GZIP`/`ZIP`/`SQLite`/`Binary` 배지를 판별한다. 이미지가 **`<= 5 MB`** 이면 `이미지` 탭으로 자동 미리보기(원본 해상도 `W × H px` 표시)하고, **`> 5 MB`** 면 `[이미지 미리보기 불러오기]` 수동 로드 버튼을 제공한다.
+- **`Hex` / `UTF-8` 페이지네이션 & 온디맨드 다운로드**: 현재 4KB 청크(`0x00000000 – 0x00000FFF`)와 `[⏮ 처음]` `[◀ 이전 4KB]` `[다음 4KB ▶]` 탐색만 렌더링하며, 전체 바이트 다운로드(0바이트 `BLOB` 포함)는 `BLOB 다운로드` 클릭 시점에만 온디맨드로 수행한다.
 
 ### 2.5 안전한 인라인 vs 멀티라인 편집 분기 (`resolveEditSurface`)
 
@@ -107,7 +117,8 @@
 - **수정 설계**: 단일 내부 헬퍼 `estimateSqliteTableRows(exec, schema, name, statMap?, meta?)`를 `sqliteIntrospector.ts`(또는 공유 내부 모듈)로 통합하고 3곳 모두에서 재사용한다( **Locality** 확보).
   1. 먼저 비용이 사실상 0인 바운디드 프로브 `SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM "schema"."table" LIMIT 10001)`을 실행한다. `cnt < 10001`이면 테이블 규모와 무관하게 **1ms 이내에 정확한 행 수**를 얻는다(FTS5 `*_data` 및 소·중형 테이블 왜곡 영구 제거).
   2. `cnt === 10001`(1만 행 초과 테이블)일 때만 `sqlite_stat1` 추정치를 우선 사용한다.
-  3. `sqlite_stat1`이 없는 대형 테이블에서, FTS5/RTREE 섀도 테이블 패턴(`%\_data`, `%\_idx`, `%\_content`, `%\_docsize`, `%\_config`) 또는 `WITHOUT ROWID` 테이블은 `MAX("rowid")` 추정을 건너뛰고 `null`을 반환해 백그라운드 `COUNT(*)` 정산(`table.countReady`)에 위임한다.
+  3. `sqlite_stat1`이 없는 대형 테이블에서, FTS5/RTREE 섀도 테이블 패턴(`%\_data`, `%\_idx`, `%\_content`, `%\_docsize`, `%\_config`, `%\_node`, `%\_parent`, `%\_rowid`) 또는 `WITHOUT ROWID` 테이블은 `MAX("rowid")` 추정을 건너뛰고 `null`을 반환해 백그라운드 `COUNT(*)` 정산(`table.countReady`)에 위임한다. 또한 음수(`est < 0`)나 스노우플레이크 희소 PK(`est > 1,000,000,000`) 역시 `null` 로 처리한다.
+  4. **탭 격리 & 쿼리 결과 행 추적**: `QueryEditor`는 클릭된 셀의 실제 `rowIndex`를 전달하고 `<DataGrid key={activeTab.id} />`로 탭별 스크롤·포커스·호버 프리뷰 상태 누수를 차단한다.
 
 ---
 
@@ -136,48 +147,63 @@ export interface GridLayoutState {
   readonly smartSeeded: boolean;
 }
 
-export interface VirtualWindow {
+export interface GridLayoutMetrics {
+  readonly totalHeight: number;
+  readonly rowTopOffsets: Int32Array;       // 길이 = rows.length + 1 (prefix-sum)
+  readonly resolvedRowHeights: Int32Array;
+  readonly totalWidth: number;
+  readonly colLeftOffsets: Int32Array;      // 길이 = visibleCols.length + 1
+  readonly resolvedColWidths: Int32Array;
+}
+
+export interface VirtualWindow extends GridLayoutMetrics {
   readonly startRow: number;
   readonly endRow: number;     // exclusive
-  readonly totalHeight: number;
-  readonly rowTopOffsets: readonly number[]; // 길이 = rows.length + 1 (prefix-sum)
-  readonly resolvedRowHeights: readonly number[];
   readonly startCol: number;
   readonly endCol: number;     // exclusive
-  readonly totalWidth: number;
-  readonly colLeftOffsets: readonly number[]; // 길이 = visibleCols.length + 1
-  readonly resolvedColWidths: readonly number[];
 }
 
 export function createGridLayout(saved?: PersistedTableLayout): GridLayoutState;
 export function seedSmartColumnWidths(
   state: GridLayoutState,
   columns: readonly ColumnInfo[],
-  sampleRows: readonly RowRecord[],
+  sampleRows: readonly GridRow[],
 ): GridLayoutState;
 export function resizeColumn(state: GridLayoutState, colName: string, widthPx: number): GridLayoutState;
 export function autoFitColumn(
   state: GridLayoutState,
   col: ColumnInfo,
-  rows: readonly RowRecord[],
+  rows: readonly GridRow[],
 ): GridLayoutState;
 export function autoFitAllColumns(
   state: GridLayoutState,
   columns: readonly ColumnInfo[],
-  rows: readonly RowRecord[],
+  rows: readonly GridRow[],
 ): GridLayoutState;
 export function resetColumnWidths(
   state: GridLayoutState,
   columns: readonly ColumnInfo[],
-  sampleRows: readonly RowRecord[],
+  sampleRows: readonly GridRow[],
 ): GridLayoutState;
 export function setRowDensity(state: GridLayoutState, mode: RowDensityMode): GridLayoutState;
 export function resizeRow(state: GridLayoutState, rowKey: string, heightPx: number): GridLayoutState;
 export function resetRowHeight(state: GridLayoutState, rowKey: string): GridLayoutState;
+export function isCellTextTruncated(value: CellValue, colWidthPx: number): boolean;
+export function precomputeGridMetrics(
+  state: GridLayoutState,
+  columns: readonly ColumnInfo[],
+  rows: readonly GridRow[],
+): GridLayoutMetrics;
+export function sliceVirtualWindow(
+  metrics: GridLayoutMetrics,
+  colCount: number,
+  rowCount: number,
+  viewport: { readonly scrollTop: number; readonly scrollLeft: number; readonly width: number; readonly height: number },
+): VirtualWindow;
 export function computeVirtualWindow(
   state: GridLayoutState,
   columns: readonly ColumnInfo[],
-  rows: readonly RowRecord[],
+  rows: readonly GridRow[],
   viewport: { readonly scrollTop: number; readonly scrollLeft: number; readonly width: number; readonly height: number },
 ): VirtualWindow;
 ```
@@ -209,7 +235,7 @@ export interface CellFormatAnalysis {
 
 export function resolveEditSurface(
   value: CellValue,
-  opts?: { readonly colWidthPx?: number; readonly truncatedInGrid?: boolean },
+  opts?: { readonly truncatedInGrid?: boolean },
 ): EditSurfaceDecision;
 
 export function analyzeCellText(text: string): CellFormatAnalysis;
@@ -242,10 +268,12 @@ stateDiagram-v2
 - **`PersistedWebviewState` 확장 ([store.ts](../src/webview/state/store.ts#L77-L84))**:
   - 기존 필드를 유지한 채 선택 필드 `inspectorDock?: 'right' | 'bottom'`, `inspectorSize?: number`, `inspectorLiveFollow?: boolean`, `tableLayouts?: Record<string, PersistedTableLayout>`를 추가해 기존 저장 상태를 가진 Webview에서도 깨지지 않고 복원된다.
 
-### 3.4 프로토콜 영향도
+### 3.4 프로토콜 및 백엔드 영향도
 
-- `src/shared/protocol.ts`의 요청/응답 유니언(`cell.get`, `blob.get`, `row.update`, `table.page`)은 **변경 없이 100% 재사용**한다.
-- Webview 내부 레이아웃/인스펙터 상태만 확장되므로 `ProtocolRouter`, `DbEditorProvider`, `SessionEditor`, 3계층 SQLite 드라이버의 계약 변경이 없다(유일한 백엔드 수정은 §2.8의 `estimateSqliteTableRows` 통합 버그 수정).
+- `src/shared/protocol.ts`의 요청/응답 스키마(`cell.get`, `blob.get`, `row.update`, `table.page`)는 기존 필드를 **하위 호환 그대로 유지**하며, `ProtocolRouter`에서 `blob.get.offset` / `blob.get.length`에 대한 **음이 아닌 안전 정수 검증(`INVALID_REQUEST`)** 만 강화한다.
+- Core 계층 변경은 두 가지다:
+  1. §2.8의 **`estimateSqliteTableRows` 통합**(FTS5 섀도 테이블 / 희소·음수 `rowid` 행 수 추정 왜곡 보정).
+  2. §2.4.1의 **`compileSelectBlobSliceByKey` & `DatabaseSession.getBlob` 바이트 슬라이싱**(방언 중립 `SUBSTR`/`SUBSTRING` + `LENGTH`로 4KB 청크만 조회해 대용량 BLOB 전체 IPC 전송 차단).
 
 ---
 
@@ -255,7 +283,7 @@ stateDiagram-v2
 
 1. **`hasPendingUnsentWork` 확장**: [store.ts](../src/webview/state/store.ts#L142-L150)의 `hasPendingUnsentWork`가 `inlineEdit` 뿐 아니라 `CellInspector`의 미저장 편집 상태(`inspectorDirty === true`)도 함께 검사한다. **External Change** 배너가 떴을 때 *"지금 새로고침하면 작성 중인 입력이 사라집니다"* 경고가 멀티라인 편집 중에도 정확히 표시된다.
 2. **`> 4KB` `text-truncated` 편집 동시성**: `cell.get`으로 전체 문자열을 불러온 뒤 편집을 커밋할 때, `row.update`의 `CellPatch.expected`에는 페이지에서 받은 원본 **Cell Value**(`text-truncated` 핸들 또는 전문 문자열)를 넘긴다. [dialectSqlBuilder.ts](../src/core/internal/dialectSqlBuilder.ts#L401-L432)의 `compileOptimisticColumnPredicate`가 바이트 길이+접두 해시를 원자적 `WHERE` 절로 검증하므로, 다른 프로세스가 그사이 값을 바꿨다면 **Optimistic Conflict**가 감지되어 최신 `currentRow`로 인스펙터와 그리드를 동기화한다.
-3. **`Ctrl+Z` 충돌 방지**: [App.tsx](../src/webview/views/App.tsx#L490-L493)의 전역 `Ctrl+Z` 핸들러는 이미 `.cm-editor` 내부 포커스 시 세션 `edit.undo`를 가로채지 않도록 가드되어 있다. `CellInspector`의 CodeMirror 6 에디터에서도 동일한 규칙으로 로컬 편집 Undo가 우선 동작한다.
+3. **`Ctrl+Z` 충돌 방지**: [App.tsx](../src/webview/views/App.tsx)의 전역 `Ctrl+Z` 핸들러는 `.cm-editor`, `<input>`, `<textarea>`, `[contenteditable="true"]` 내부 포커스 시 세션 `edit.undo`를 가로채지 않고 입력 요소 자체 Undo가 우선 동작한다. 또한 `> 4KB` 셀은 `fullText` 로드 완료 후에만 CodeMirror를 마운트해 `cmHistory`에 절단 미리보기가 섞이지 않게 보장한다.
 4. **기본 `read-only` 존중**: 읽기 전용 **Working Mode** 또는 읽기 전용 **Table**에서는 인스펙터가 드래그 조회·복사·JSON Pretty 보기만 허용하며, 실수로 내용을 수정하려 할 경우 상단 `편집 잠금 해제` 버튼을 안내한다.
 
 ---
@@ -268,10 +296,10 @@ stateDiagram-v2
 
 | Seam | 테스트 대상 & 도구 | 검증 범위 (Catches) | 미검증 범위 (Misses) |
 |---|---|---|---|
-| **Seam 2 보강** | `estimateSqliteTableRows` (Vitest + 실제 `sqlite3` FTS5 픽스처) | FTS5 `*_data` 섀도 테이블·희소 `rowid`·`WITHOUT ROWID`·대형 테이블에서 과대 추정 없이 정확한 행 수 또는 `null` 반환 | 실제 수천만 행 디스크 I/O 프로파일 |
-| **Seam 5a** | `GridLayoutModel` (`vitest`, 순수 함수) | 열 드래그 클램핑, CJK 가중 Auto-fit, `Compact`/`Normal`/`Wrap` 높이 산출, 개별 행 리사이즈, prefix-sum·이진 탐색 가상 윈도우 경계, 직렬화 복원 | 실제 브라우저 폰트 메트릭 미세 차이 |
-| **Seam 5b** | `cellValueFormat` (`vitest`, 순수 함수) | `\n`/`\r`·장문·`text-truncated`·JSON·BLOB vs 스칼라에 대한 `resolveEditSurface` 라우팅, JSON Pretty/Minify·오류 진단, 줄/바이트 계산 | DOM 내 CodeMirror 키바인딩 이벤트 전달 |
-| **Seam 5c** | `DataGrid` + `CellInspector` + `App` (`vitest` + `jsdom`) | 멀티라인 더블클릭 시 `<input>` 대신 `CellInspector` 열림(개행 보존), `cell.get` 완료 전 편집 잠금, `Ctrl+Enter` 저장, `dirty` 셀 전환 보호 및 `External Change` 경고, 열/행 리사이즈·밀도 토글 DOM 반영 | 실제 VS Code Webview 스크롤바 픽셀 렌더링 |
+| **Seam 2 & 4 보강** | `estimateSqliteTableRows` / `getBlob` / `ProtocolRouter` (Vitest + 실제 SQLite FTS5 & BLOB 픽스처) | FTS5 `*_data` 섀도·음수/희소 `rowid` 추정, `offset > 0`(`length` 생략 포함) 바이트 슬라이스, 소수/`NaN`/음수 `offset`/`length` `INVALID_REQUEST` 거부 | 실제 수천만 행 디스크 I/O 프로파일 |
+| **Seam 5a** | `GridLayoutModel` (`vitest`, 순수 함수) | 열 드래그 클램핑, CJK 가중 Auto-fit, `Compact`/`Normal`/`Wrap` 높이 산출, 개별 행 리사이즈, `precomputeGridMetrics`(`Int32Array`) + `sliceVirtualWindow` 경계, `isCellTextTruncated`, 직렬화 복원 | 실제 브라우저 폰트 메트릭 미세 차이 |
+| **Seam 5b** | `cellValueFormat` (`vitest`, 순수 함수) | `\n`/`\r`·장문·`text-truncated`·JSON·BLOB vs 스칼라에 대한 `resolveEditSurface` 라우팅, JSON Pretty/Minify·오류 진단, 줄/바이트 계산, BLOB 매직 시그니처(`PNG`/`JPEG`/`GIF`/`WebP`/`BMP`/`ICO`/`PDF`/`GZIP`/`ZIP`/`SQLite`) 및 `formatHexDump` | DOM 내 CodeMirror 키바인딩 이벤트 전달 |
+| **Seam 5c** | `DataGrid` + `CellInspector` + `App` (`vitest` + `jsdom`) | 멀티라인 더블클릭 시 `<input>` 대신 `CellInspector` 열림(개행 보존), `cell.get` 완료 전 편집 잠금, `NULL` 메타 표시, `Ctrl+Enter` 저장, `dirty` 전환 보호 및 `External Change` 경고, 열/행 리사이즈·`Wrap`(>=32px)·호버 `⤢`·`Space` 토글 닫기, 4KB BLOB 청크 페이지네이션 및 `<=5MB`/`>5MB` 이미지 미리보기 | 실제 VS Code Webview 스크롤바 픽셀 렌더링 |
 
 ### 5.2 수직 슬라이스 구현 순서
 

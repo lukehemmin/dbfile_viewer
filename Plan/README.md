@@ -37,14 +37,12 @@ VS Code에서 `.db` 파일을 클릭하면 별도 프로그램 설치·실행 �
 | [06-performance.md](./06-performance.md) | Worker 격리, `vscode.dev` 50MB 프로파일, 페이지네이션, 가상 스크롤, 취소 |
 | [07-testing.md](./07-testing.md) | TDD 5대 공개 Seam, 드라이버 계약 스위트, 수직 슬라이스, CI |
 | [08-milestones.md](./08-milestones.md) | M0~M6 단계별 작업, 완료 조건, 우선순위 규칙 |
-| [09-risks-and-decisions.md](./09-risks-and-decisions.md) | 리스크 매트릭스, ADR 인덱스, 확정 결정 기록(Q1–Q17) |
+| [09-risks-and-decisions.md](./09-risks-and-decisions.md) | 리스크 매트릭스, ADR 인덱스, 확정 결정 기록(Q1–Q18) |
 | [10-dev-setup.md](./10-dev-setup.md) | Node/Web 듀얼 엔트리 `package.json`, `esbuild.mjs`, 디버깅, VSIX 패키징 |
-| [11-grid-ux-and-cell-editor.md](./11-grid-ux-and-cell-editor.md) | **(v1.1)** 열·행 크기 조절, 호버 프리뷰, 통합 `CellInspector`, 멀티라인 편집, FTS5 추정 보정 |
+| [11-grid-ux-and-cell-editor.md](./11-grid-ux-and-cell-editor.md) | **(v1.1)** 열·행 크기 조절, 호버 프리뷰, 통합 `CellInspector`, 멀티라인 편집, 4KB BLOB/이미지 미리보기, FTS5 추정 보정 |
 | [연구 노트](../docs/research/01-sqlite-engines-and-vscode-apis.md) | `node:sqlite`, `node-sqlite3-wasm`, `@sqlite.org/sqlite-wasm`, VS Code 문서 1차 검증 |
 
 ## 다음 액션
 
 - [x] v1 (M0–M5) 코어 도메인·3계층 SQLite 드라이버·Host·Webview 구현, TDD 5계층 테스트·벤치마크·원클릭 클린 빌드(`scripts/build-all.sh`)·VSIX 패키징 완료
-- [ ] M6 Slice 1: FTS5 섀도 테이블 / 희소 `rowid` 행 수 추정 보정(`estimateSqliteTableRows`) Red → Green TDD 구현
-- [ ] M6 Slice 2~3: `GridLayoutModel` 열 리사이즈·CJK Auto-fit·말줄임(`…`)·사이드바 스플리터·행 밀도/행 높이 드래그·prefix-sum 가상 스크롤 구현
-- [ ] M6 Slice 4~6: 통합 `CellInspector`(우측/하단 도킹·JSON Pretty·CodeMirror 6 멀티라인 편집·`>4KB` 지연 로드 편집·초안 보호)·호버 프리뷰 구현 및 `build-all.sh` 클린 검증
+- [x] M6 (v1.1) 그리드 UX · 통합 `CellInspector` · 4KB BLOB 청크/이미지 미리보기 · FTS5 행 수 추정 보정 구현 및 문서 동기화 (리뷰 지적 보완 및 최종 커밋 대기)

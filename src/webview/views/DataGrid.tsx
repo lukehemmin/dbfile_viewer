@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type {
   CellInput,
   CellValue,
@@ -9,6 +9,31 @@ import type {
   TablePage,
 } from '../../shared/sqlTypes';
 import {
+  countTextLines,
+  detectBlobSignature,
+  parseCellDraftToInput,
+  resolveEditSurface,
+} from '../state/cellValueFormat';
+import {
+  autoFitAllColumns,
+  autoFitColumn,
+  createGridLayout,
+  type GridLayoutState,
+  HORIZ_VIRTUAL_COL_THRESHOLD,
+  isCellTextTruncated,
+  precomputeGridMetrics,
+  resetColumnWidths,
+  resetRowHeight,
+  resizeColumn,
+  resizeRow,
+  type RowDensityMode,
+  rowLayoutKey,
+  seedSmartColumnWidths,
+  setBaseRowHeight,
+  setRowDensity,
+  sliceVirtualWindow,
+} from '../state/gridLayout';
+import {
   buildSqlLiteralForUpdate,
   cellValueMatchesSearch,
   formatByteSize,
@@ -16,11 +41,10 @@ import {
   type InlineEditDraft,
 } from '../state/store';
 
-const ROW_HEIGHT = 24;
-const OVERSCAN_ROWS = 20;
-const HORIZ_COL_THRESHOLD = 30;
-const APPROX_COL_WIDTH = 160;
-const OVERSCAN_COLS = 5;
+const GUTTER_WIDTH = 38;
+const HOVER_PREVIEW_DELAY_MS = 300;
+const HOVER_PREVIEW_MAX_CHARS = 1000;
+const HOVER_PREVIEW_MAX_LINES = 10;
 
 const FILTER_OP_LABELS: Readonly<Record<FilterOp, string>> = {
   eq: '=',
@@ -35,6 +59,22 @@ const FILTER_OP_LABELS: Readonly<Record<FilterOp, string>> = {
   isNotNull: 'is not null',
 };
 
+export interface InspectorOpenRequest {
+  readonly rowIndex: number;
+  readonly rowKey: string | null;
+  readonly col: ColumnInfo;
+  readonly value: CellValue;
+  readonly startEditing?: boolean;
+  readonly initialDraftText?: string;
+}
+
+export interface CellFocusNotification {
+  readonly rowIndex: number;
+  readonly rowKey: string | null;
+  readonly col: ColumnInfo;
+  readonly value: CellValue;
+}
+
 interface DataGridProps {
   readonly tabId: string;
   readonly page: TablePage | null;
@@ -48,6 +88,11 @@ interface DataGridProps {
   readonly searchText: string;
   readonly searchOpen: boolean;
   readonly inlineEdit: InlineEditDraft | null;
+  readonly layout?: GridLayoutState;
+  readonly onLayoutChange?: (next: GridLayoutState) => void;
+  readonly inspectorOpen?: boolean;
+  readonly inspectedCellKey?: string | null;
+  readonly onToggleInspector?: () => void;
   readonly onToggleSort: (column: string) => void;
   readonly onClearSort: () => void;
   readonly onAddFilter: (filter: FilterSpec) => void;
@@ -61,7 +106,9 @@ interface DataGridProps {
   readonly onCommitEdit: (nextInput: CellInput) => void;
   readonly onCancelEdit: () => void;
   readonly onSetNullCell: (rowKey: string, colName: string, expected: CellValue) => void;
-  readonly onInspectCell: (column: string, value: CellValue) => void;
+  readonly onInspectCell?: (column: string, value: CellValue) => void;
+  readonly onOpenCellInspector?: (req: InspectorOpenRequest) => void;
+  readonly onFocusCellChange?: (req: CellFocusNotification) => void;
   readonly onCopyText: (text: string) => void;
   readonly onGenerateUpdateSql: (sql: string) => void;
   readonly onOpenAddRow: () => void;
@@ -70,38 +117,29 @@ interface DataGridProps {
   readonly onNotifyReadOnlyAttempt: () => void;
 }
 
-function isNumericCell(val: CellValue): boolean {
-  return (
-    typeof val === 'number' ||
-    (val !== null && typeof valueTypeTag(val) === 'string' && valueTypeTag(val) === 'bigint')
-  );
-}
-
 function valueTypeTag(val: CellValue): string | null {
   return val !== null && typeof val === 'object' && '$t' in val ? val.$t : null;
 }
 
-function parseDraftToCellInput(col: ColumnInfo, draft: InlineEditDraft): CellInput {
-  if (draft.isNull) return null;
-  const trimmed = draft.draftText.trim();
-  const typeUpper = col.declaredType.toUpperCase();
+function isNumericCell(val: CellValue): boolean {
+  return (
+    typeof val === 'number' ||
+    (val !== null && valueTypeTag(val) === 'bigint')
+  );
+}
 
-  if (typeUpper.includes('INT') && /^-?\d+$/.test(trimmed)) {
-    const num = Number(trimmed);
-    if (Number.isSafeInteger(num)) return num;
-    return { $t: 'bigint', v: trimmed };
+function buildHoverPreviewText(val: CellValue): string {
+  const raw =
+    val !== null && typeof val === 'object' && '$t' in val && val.$t === 'text-truncated'
+      ? `${val.preview}\n… (총 ${formatByteSize(val.totalBytes)} — 클릭하여 인스펙터에서 전문 보기)`
+      : formatCellDisplay(val);
+  const lines = raw.split(/\r\n|\r|\n/);
+  const clippedLines = lines.slice(0, HOVER_PREVIEW_MAX_LINES).join('\n');
+  const sliced = clippedLines.slice(0, HOVER_PREVIEW_MAX_CHARS);
+  if (lines.length > HOVER_PREVIEW_MAX_LINES || clippedLines.length > HOVER_PREVIEW_MAX_CHARS) {
+    return `${sliced}…`;
   }
-  if (/^-?\d+$/.test(trimmed) && draft.expected !== null && typeof draft.expected === 'object' && '$t' in draft.expected && draft.expected.$t === 'bigint') {
-    return { $t: 'bigint', v: trimmed };
-  }
-  if (
-    (typeUpper.includes('REAL') || typeUpper.includes('FLOA') || typeUpper.includes('DOUB')) &&
-    trimmed !== '' &&
-    Number.isFinite(Number(trimmed))
-  ) {
-    return Number(trimmed);
-  }
-  return draft.draftText;
+  return sliced;
 }
 
 export function DataGrid(props: DataGridProps) {
@@ -114,6 +152,23 @@ export function DataGrid(props: DataGridProps) {
     row: 0,
     col: 0,
   });
+
+  const [internalLayout, setInternalLayout] = useState<GridLayoutState>(
+    () => props.layout ?? createGridLayout(),
+  );
+  const layout = props.layout && props.onLayoutChange ? props.layout : internalLayout;
+  const layoutRef = useRef(layout);
+  layoutRef.current = layout;
+
+  const updateLayout = (next: GridLayoutState) => {
+    layoutRef.current = next;
+    if (props.onLayoutChange) {
+      props.onLayoutChange(next);
+    }
+    if (!(props.layout && props.onLayoutChange)) {
+      setInternalLayout(next);
+    }
+  };
 
   const [filterOpen, setFilterOpen] = useState(false);
   const [filterCol, setFilterCol] = useState('');
@@ -130,11 +185,45 @@ export function DataGrid(props: DataGridProps) {
     readonly x: number;
     readonly y: number;
     readonly rowIdx: number;
-    readonly colName: string;
+    readonly col: ColumnInfo;
     readonly value: CellValue;
     readonly rowKey: string | null;
     readonly rowCells: Readonly<Record<string, CellValue>>;
   } | null>(null);
+
+  const [hoverPreview, setHoverPreview] = useState<{
+    readonly x: number;
+    readonly y: number;
+    readonly text: string;
+  } | null>(null);
+  const hoverTimerRef = useRef<number | null>(null);
+  const suppressSortClickUntilRef = useRef(0);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  const clearHoverPreview = () => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    setHoverPreview(null);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (hoverTimerRef.current !== null) {
+        window.clearTimeout(hoverTimerRef.current);
+      }
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
+  // Seed smart column widths on initial page load unless already seeded/restored
+  useEffect(() => {
+    if (props.page && !layout.smartSeeded) {
+      updateLayout(seedSmartColumnWidths(layout, props.page.columns, props.page.rows));
+    }
+  }, [props.tabId, props.page?.table.name, props.page?.columns, props.page?.rows, layout.smartSeeded]);
 
   const visibleColumns = useMemo(() => {
     if (!props.page) return [];
@@ -143,25 +232,29 @@ export function DataGrid(props: DataGridProps) {
   }, [props.page, props.hiddenColumns]);
 
   const rows = props.page?.rows ?? [];
-  const totalHeight = rows.length * ROW_HEIGHT;
-  const startRow = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN_ROWS);
-  const visibleRowCount = Math.ceil(viewportH / ROW_HEIGHT) + OVERSCAN_ROWS * 2;
-  const endRow = Math.min(rows.length, startRow + visibleRowCount);
 
-  // Horizontal virtualization only when columns exceed 30
-  const useHorizVirtual = visibleColumns.length > HORIZ_COL_THRESHOLD;
-  const startCol = useHorizVirtual
-    ? Math.max(0, Math.floor(scrollLeft / APPROX_COL_WIDTH) - OVERSCAN_COLS)
-    : 0;
-  const endCol = useHorizVirtual
-    ? Math.min(
-        visibleColumns.length,
-        startCol + Math.ceil(viewportW / APPROX_COL_WIDTH) + OVERSCAN_COLS * 2,
-      )
-    : visibleColumns.length;
-  const renderedCols = visibleColumns.slice(startCol, endCol);
+  const gridMetrics = useMemo(
+    () => precomputeGridMetrics(layout, visibleColumns, rows),
+    [layout, visibleColumns, rows],
+  );
+
+  const win = useMemo(
+    () =>
+      sliceVirtualWindow(gridMetrics, visibleColumns.length, rows.length, {
+        scrollTop,
+        scrollLeft,
+        width: viewportW,
+        height: viewportH,
+      }),
+    [gridMetrics, visibleColumns.length, rows.length, scrollTop, scrollLeft, viewportW, viewportH],
+  );
+
+  const useHorizVirtual = visibleColumns.length > HORIZ_VIRTUAL_COL_THRESHOLD;
+  const renderedCols = visibleColumns.slice(win.startCol, win.endCol);
+  const totalGridWidth = GUTTER_WIDTH + win.totalWidth;
 
   const handleScroll = (e: Event) => {
+    clearHoverPreview();
     const el = e.currentTarget as HTMLDivElement;
     setScrollTop(el.scrollTop);
     setScrollLeft(el.scrollLeft);
@@ -196,16 +289,60 @@ export function DataGrid(props: DataGridProps) {
   const allRowKeys = page.editable ? page.rows.map((r) => r.key) : [];
   const selectedSet = new Set(props.selectedKeys);
 
-  const beginInlineEdit = (rowIndex: number, col: ColumnInfo, rowKey: string, val: CellValue) => {
-    if (!page.editable) return;
+  const openInspectorForCell = (req: InspectorOpenRequest) => {
+    clearHoverPreview();
+    if (props.onOpenCellInspector) {
+      props.onOpenCellInspector(req);
+    } else {
+      props.onInspectCell?.(req.col.name, req.value);
+    }
+  };
+
+  const moveFocus = (nextRow: number, nextCol: number) => {
+    setFocusedCell({ row: nextRow, col: nextCol });
+    const targetRow = rows[nextRow];
+    const targetCol = visibleColumns[nextCol];
+    if (targetRow && targetCol && props.onFocusCellChange) {
+      props.onFocusCellChange({
+        rowIndex: nextRow,
+        rowKey: typeof targetRow.key === 'string' ? targetRow.key : null,
+        col: targetCol,
+        value: targetRow.cells[targetCol.name] ?? null,
+      });
+    }
+  };
+
+  const beginEditAtCell = (
+    rowIndex: number,
+    col: ColumnInfo,
+    colIdx: number,
+    rowKey: string | null,
+    val: CellValue,
+    forceInspector = false,
+  ) => {
+    const colWidthPx = win.resolvedColWidths[colIdx] ?? 160;
+    const truncatedInGrid = isCellTextTruncated(val, colWidthPx);
+    const decision = resolveEditSurface(val, { truncatedInGrid });
+
+    if (!page.editable) {
+      if (forceInspector || decision.target === 'inspector') {
+        openInspectorForCell({ rowIndex, rowKey: null, col, value: val, startEditing: false });
+      }
+      return;
+    }
+
     if (!props.canEditSession) {
       props.onNotifyReadOnlyAttempt();
       return;
     }
-    if (val !== null && typeof val === 'object' && '$t' in val && (val.$t === 'blob' || val.$t === 'text-truncated')) {
-      props.onInspectCell(col.name, val);
+
+    if (rowKey === null) return;
+
+    if (forceInspector || decision.target === 'inspector') {
+      openInspectorForCell({ rowIndex, rowKey, col, value: val, startEditing: true });
       return;
     }
+
     props.onStartEdit({
       tabId: props.tabId,
       rowIndex,
@@ -217,7 +354,66 @@ export function DataGrid(props: DataGridProps) {
     });
   };
 
+  const attachDragListeners = (onMove: (ev: MouseEvent) => void, onDone?: () => void) => {
+    dragCleanupRef.current?.();
+    const onUp = () => {
+      cleanup();
+      onDone?.();
+    };
+    const cleanup = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      if (dragCleanupRef.current === cleanup) {
+        dragCleanupRef.current = null;
+      }
+    };
+    dragCleanupRef.current = cleanup;
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const startColumnResize = (e: MouseEvent, colName: string, initialWidth: number) => {
+    e.preventDefault();
+    e.stopPropagation();
+    clearHoverPreview();
+    const startX = e.clientX;
+    let dragged = false;
+
+    attachDragListeners(
+      (ev: MouseEvent) => {
+        if (Math.abs(ev.clientX - startX) >= 2) dragged = true;
+        updateLayout(resizeColumn(layoutRef.current, colName, initialWidth + (ev.clientX - startX)));
+      },
+      () => {
+        if (dragged) {
+          suppressSortClickUntilRef.current = Date.now() + 250;
+        }
+      },
+    );
+  };
+
+  const startRowResize = (e: MouseEvent, rKey: string, initialHeight: number) => {
+    e.preventDefault();
+    e.stopPropagation();
+    clearHoverPreview();
+    const startY = e.clientY;
+    const applyGlobal = e.shiftKey;
+
+    attachDragListeners((ev: MouseEvent) => {
+      const nextHeight = initialHeight + (ev.clientY - startY);
+      if (applyGlobal) {
+        updateLayout(setBaseRowHeight(layoutRef.current, nextHeight));
+      } else {
+        updateLayout(resizeRow(layoutRef.current, rKey, nextHeight));
+      }
+    });
+  };
+
   const handleGridKeyDown = (e: KeyboardEvent) => {
+    if (e.key === 'Escape') {
+      clearHoverPreview();
+      return;
+    }
     if (props.inlineEdit) return;
     const maxRow = Math.max(0, rows.length - 1);
     const maxCol = Math.max(0, visibleColumns.length - 1);
@@ -244,12 +440,51 @@ export function DataGrid(props: DataGridProps) {
       case 'End':
         nextCol = maxCol;
         break;
+      case ' ': {
+        const r = rows[focusedCell.row];
+        const c = visibleColumns[focusedCell.col];
+        if (r && c) {
+          e.preventDefault();
+          const rowKey = typeof r.key === 'string' ? r.key : null;
+          const cellKey = `${props.tabId}|${rowKey ?? focusedCell.row}|${c.name}`;
+          if (props.inspectorOpen && props.inspectedCellKey === cellKey && props.onToggleInspector) {
+            props.onToggleInspector();
+          } else {
+            openInspectorForCell({
+              rowIndex: focusedCell.row,
+              rowKey,
+              col: c,
+              value: r.cells[c.name] ?? null,
+              startEditing: false,
+            });
+          }
+        }
+        return;
+      }
       case 'Enter': {
         const targetRow = rows[focusedCell.row];
         const targetCol = visibleColumns[focusedCell.col];
-        if (targetRow && targetCol && page.editable && typeof targetRow.key === 'string') {
+        if (targetRow && targetCol && page.editable) {
           e.preventDefault();
-          beginInlineEdit(focusedCell.row, targetCol, targetRow.key, targetRow.cells[targetCol.name] ?? null);
+          beginEditAtCell(
+            focusedCell.row,
+            targetCol,
+            focusedCell.col,
+            typeof targetRow.key === 'string' ? targetRow.key : null,
+            targetRow.cells[targetCol.name] ?? null,
+            e.shiftKey,
+          );
+          return;
+        }
+        if (targetRow && targetCol && e.shiftKey) {
+          e.preventDefault();
+          openInspectorForCell({
+            rowIndex: focusedCell.row,
+            rowKey: null,
+            col: targetCol,
+            value: targetRow.cells[targetCol.name] ?? null,
+            startEditing: false,
+          });
           return;
         }
         nextRow = Math.min(maxRow, focusedCell.row + 1);
@@ -271,7 +506,7 @@ export function DataGrid(props: DataGridProps) {
     }
 
     e.preventDefault();
-    setFocusedCell({ row: nextRow, col: nextCol });
+    moveFocus(nextRow, nextCol);
   };
 
   const submitNewFilter = (e: Event) => {
@@ -287,6 +522,23 @@ export function DataGrid(props: DataGridProps) {
     setFilterOpen(false);
   };
 
+  const scheduleCellHoverPreview = (e: MouseEvent, val: CellValue, truncated: boolean) => {
+    clearHoverPreview();
+    if (!truncated) return;
+    const x = e.clientX;
+    const y = e.clientY;
+    hoverTimerRef.current = window.setTimeout(() => {
+      hoverTimerRef.current = null;
+      setHoverPreview({ x, y, text: buildHoverPreviewText(val) });
+    }, HOVER_PREVIEW_DELAY_MS);
+  };
+
+  const densityOptions: readonly { readonly mode: RowDensityMode; readonly label: string }[] = [
+    { mode: 'compact', label: 'Compact' },
+    { mode: 'normal', label: 'Normal' },
+    { mode: 'wrap', label: 'Wrap' },
+  ];
+
   return (
     <div
       class="grid-wrapper"
@@ -294,55 +546,93 @@ export function DataGrid(props: DataGridProps) {
         if (headerMenu) setHeaderMenu(null);
         if (cellMenu) setCellMenu(null);
       }}
+      onMouseDown={() => clearHoverPreview()}
     >
-      {/* Filter chips & hidden columns bar */}
+      {/* Filter chips, hidden columns, row density & inspector controls */}
       <div class="grid-filter-bar">
-        {props.filters.map((f, idx) => (
-          <span class="filter-chip" key={`${f.column}-${f.op}-${idx}`}>
-            <span>
-              {f.column} {FILTER_OP_LABELS[f.op]}{' '}
-              {f.op !== 'isNull' && f.op !== 'isNotNull' ? `"${String(f.value ?? '')}"` : ''}
+        <div class="filter-bar-left">
+          {props.filters.map((f, idx) => (
+            <span class="filter-chip" key={`${f.column}-${f.op}-${idx}`}>
+              <span>
+                {f.column} {FILTER_OP_LABELS[f.op]}{' '}
+                {f.op !== 'isNull' && f.op !== 'isNotNull' ? `"${String(f.value ?? '')}"` : ''}
+              </span>
+              <button
+                type="button"
+                class="chip-close"
+                aria-label="필터 제거"
+                onClick={() => props.onRemoveFilter(idx)}
+              >
+                ×
+              </button>
             </span>
+          ))}
+          <button
+            type="button"
+            class="btn-secondary btn-small"
+            onClick={() => {
+              setFilterCol(visibleColumns[0]?.name ?? '');
+              setFilterOpen((prev) => !prev);
+            }}
+          >
+            + 필터
+          </button>
+          {props.hiddenColumns.length > 0 ? (
+            <button type="button" class="btn-secondary btn-small" onClick={props.onShowAllColumns}>
+              숨긴 컬럼 모두 표시 ({props.hiddenColumns.length})
+            </button>
+          ) : null}
+          {props.searchOpen ? (
+            <div class="inline-search-box">
+              <input
+                type="search"
+                class="input-control input-small"
+                placeholder="현재 페이지 검색…"
+                value={props.searchText}
+                onInput={(e) => props.onSearchChange((e.target as HTMLInputElement).value)}
+                autoFocus
+              />
+              <button type="button" class="btn-small" onClick={props.onCloseSearch}>
+                닫기
+              </button>
+            </div>
+          ) : null}
+        </div>
+
+        <div class="filter-bar-right">
+          <div class="density-group" role="group" aria-label="행 보기 밀도">
+            {densityOptions.map((opt) => (
+              <button
+                key={opt.mode}
+                type="button"
+                class={`btn-small density-btn ${layout.rowDensity === opt.mode ? 'is-toggled' : ''}`}
+                aria-pressed={layout.rowDensity === opt.mode}
+                onClick={() => updateLayout(setRowDensity(layout, opt.mode))}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            class="btn-secondary btn-small"
+            title="모든 열 너비 자동 맞춤"
+            onClick={() => updateLayout(autoFitAllColumns(layout, visibleColumns, rows))}
+          >
+            자동 맞춤
+          </button>
+          {props.onToggleInspector ? (
             <button
               type="button"
-              class="chip-close"
-              aria-label="필터 제거"
-              onClick={() => props.onRemoveFilter(idx)}
+              class={`btn-secondary btn-small ${props.inspectorOpen ? 'is-toggled' : ''}`}
+              aria-pressed={Boolean(props.inspectorOpen)}
+              title="셀 인스펙터 열기/닫기 (Alt+I)"
+              onClick={props.onToggleInspector}
             >
-              ×
+              인스펙터
             </button>
-          </span>
-        ))}
-        <button
-          type="button"
-          class="btn-secondary btn-small"
-          onClick={() => {
-            setFilterCol(visibleColumns[0]?.name ?? '');
-            setFilterOpen((prev) => !prev);
-          }}
-        >
-          + 필터
-        </button>
-        {props.hiddenColumns.length > 0 ? (
-          <button type="button" class="btn-secondary btn-small" onClick={props.onShowAllColumns}>
-            숨긴 컬럼 모두 표시 ({props.hiddenColumns.length})
-          </button>
-        ) : null}
-        {props.searchOpen ? (
-          <div class="inline-search-box">
-            <input
-              type="search"
-              class="input-control input-small"
-              placeholder="현재 페이지 검색…"
-              value={props.searchText}
-              onInput={(e) => props.onSearchChange((e.target as HTMLInputElement).value)}
-              autoFocus
-            />
-            <button type="button" class="btn-small" onClick={props.onCloseSearch}>
-              닫기
-            </button>
-          </div>
-        ) : null}
+          ) : null}
+        </div>
       </div>
 
       {filterOpen ? (
@@ -394,40 +684,65 @@ export function DataGrid(props: DataGridProps) {
         tabIndex={0}
         onScroll={handleScroll}
         onKeyDown={handleGridKeyDown}
+        onMouseLeave={clearHoverPreview}
       >
-        <div class="grid-header" role="row">
-          {page.editable ? (
-            <div class="grid-cell grid-checkbox-col">
+        <div
+          class="grid-header"
+          role="row"
+          style={{ minWidth: `${totalGridWidth}px` }}
+        >
+          <div class="grid-cell grid-gutter-col">
+            {page.editable ? (
               <input
                 type="checkbox"
                 aria-label="현재 페이지 행 전체 선택"
                 checked={allRowKeys.length > 0 && allRowKeys.every((k) => selectedSet.has(k))}
                 onChange={() => props.onToggleSelectAll(allRowKeys)}
               />
-            </div>
+            ) : (
+              <span class="gutter-row-num">#</span>
+            )}
+          </div>
+          {useHorizVirtual && win.startCol > 0 ? (
+            <div style={{ width: `${win.colLeftOffsets[win.startCol]}px`, flexShrink: 0 }} />
           ) : null}
-          {useHorizVirtual && startCol > 0 ? (
-            <div style={{ width: `${startCol * APPROX_COL_WIDTH}px`, flexShrink: 0 }} />
-          ) : null}
-          {renderedCols.map((col) => {
+          {renderedCols.map((col, colLocalIdx) => {
+            const colIdx = win.startCol + colLocalIdx;
+            const colWidth = win.resolvedColWidths[colIdx] ?? 160;
             const sortEntry = props.sort.find((s) => s.column === col.name);
             return (
               <div
                 key={col.name}
                 role="columnheader"
                 class="grid-cell grid-header-cell"
-                onClick={() => props.onToggleSort(col.name)}
+                style={{ width: `${colWidth}px` }}
+                onClick={() => {
+                  if (Date.now() < suppressSortClickUntilRef.current) return;
+                  props.onToggleSort(col.name);
+                }}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   setHeaderMenu({ x: e.clientX, y: e.clientY, col: col.name });
                 }}
-                title={`${col.name} (${col.declaredType || 'ANY'})`}
+                title={`${col.name} (${col.declaredType || 'ANY'}) — 경계 드래그: 너비 조절 / 더블클릭: 자동 맞춤`}
               >
                 <span class="header-name">{col.name}</span>
                 {col.primaryKeyOrder ? <span class="pk-badge">PK</span> : null}
                 {sortEntry ? (
                   <span class="sort-indicator">{sortEntry.dir === 'asc' ? '▲' : '▼'}</span>
                 ) : null}
+                <div
+                  class="col-resize-handle"
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label={`${col.name} 열 너비 조절`}
+                  onClick={(e) => e.stopPropagation()}
+                  onMouseDown={(e) => startColumnResize(e, col.name, colWidth)}
+                  onDblClick={(e) => {
+                    e.stopPropagation();
+                    updateLayout(autoFitColumn(layoutRef.current, col, rows));
+                  }}
+                />
               </div>
             );
           })}
@@ -443,26 +758,32 @@ export function DataGrid(props: DataGridProps) {
             ) : null}
           </div>
         ) : (
-          <div class="grid-body-spacer" style={{ height: `${totalHeight}px` }}>
+          <div
+            class="grid-body-spacer"
+            style={{ height: `${win.totalHeight}px`, minWidth: `${totalGridWidth}px` }}
+          >
             <div
               class="grid-body-window"
-              style={{ transform: `translateY(${startRow * ROW_HEIGHT}px)` }}
+              style={{ transform: `translateY(${win.rowTopOffsets[win.startRow] ?? 0}px)` }}
             >
-              {rows.slice(startRow, endRow).map((row, localIdx) => {
-                const rowIdx = startRow + localIdx;
+              {rows.slice(win.startRow, win.endRow).map((row, localIdx) => {
+                const rowIdx = win.startRow + localIdx;
                 const rowKey: string | null = typeof row.key === 'string' ? row.key : null;
+                const rLayoutKey = rowLayoutKey(row, rowIdx);
+                const resolvedHeight = win.resolvedRowHeights[rowIdx] ?? 24;
                 const isSelected = rowKey !== null && selectedSet.has(rowKey);
+                const isWrappedRow = layout.rowDensity === 'wrap' || resolvedHeight >= 32;
 
                 return (
                   <div
                     key={rowKey ?? `ro-${rowIdx}`}
                     role="row"
                     aria-rowindex={rowIdx + 1}
-                    class={`grid-row ${isSelected ? 'is-selected' : ''}`}
-                    style={{ height: `${ROW_HEIGHT}px` }}
+                    class={`grid-row ${isSelected ? 'is-selected' : ''} ${isWrappedRow ? 'is-wrapped' : ''}`}
+                    style={{ height: `${resolvedHeight}px` }}
                   >
-                    {page.editable ? (
-                      <div class="grid-cell grid-checkbox-col">
+                    <div class="grid-cell grid-gutter-col">
+                      {page.editable ? (
                         <input
                           type="checkbox"
                           aria-label={`행 ${rowIdx + 1} 선택`}
@@ -470,13 +791,29 @@ export function DataGrid(props: DataGridProps) {
                           disabled={rowKey === null}
                           onChange={() => rowKey && props.onToggleRowSelect(rowKey)}
                         />
-                      </div>
-                    ) : null}
-                    {useHorizVirtual && startCol > 0 ? (
-                      <div style={{ width: `${startCol * APPROX_COL_WIDTH}px`, flexShrink: 0 }} />
+                      ) : (
+                        <span class="gutter-row-num">{rowIdx + 1}</span>
+                      )}
+                      <div
+                        class="row-resize-handle"
+                        role="separator"
+                        aria-orientation="horizontal"
+                        aria-label={`행 ${rowIdx + 1} 높이 조절`}
+                        title="드래그: 이 행 높이 조절 / Shift+드래그: 전체 기본 높이 / 더블클릭: 초기화"
+                        onClick={(e) => e.stopPropagation()}
+                        onMouseDown={(e) => startRowResize(e, rLayoutKey, resolvedHeight)}
+                        onDblClick={(e) => {
+                          e.stopPropagation();
+                          updateLayout(resetRowHeight(layoutRef.current, rLayoutKey));
+                        }}
+                      />
+                    </div>
+                    {useHorizVirtual && win.startCol > 0 ? (
+                      <div style={{ width: `${win.colLeftOffsets[win.startCol]}px`, flexShrink: 0 }} />
                     ) : null}
                     {renderedCols.map((col, colLocalIdx) => {
-                      const colIdx = startCol + colLocalIdx;
+                      const colIdx = win.startCol + colLocalIdx;
+                      const colWidth = win.resolvedColWidths[colIdx] ?? 160;
                       const val = row.cells[col.name] ?? null;
                       const isFocused = focusedCell.row === rowIdx && focusedCell.col === colIdx;
                       const isEditingHere =
@@ -485,6 +822,9 @@ export function DataGrid(props: DataGridProps) {
                         props.inlineEdit.colName === col.name;
                       const isSearchHit = cellValueMatchesSearch(val, props.searchText);
                       const tag = valueTypeTag(val);
+                      const lineCount = typeof val === 'string' ? countTextLines(val) : 1;
+                      const displayStr = val === null ? '' : formatCellDisplay(val);
+                      const isVisuallyTruncated = isCellTextTruncated(val, colWidth);
 
                       return (
                         <div
@@ -494,18 +834,21 @@ export function DataGrid(props: DataGridProps) {
                           class={`grid-cell ${isFocused ? 'is-focused' : ''} ${
                             isNumericCell(val) ? 'is-numeric' : ''
                           } ${isSearchHit ? 'is-search-hit' : ''}`}
-                          onClick={() => setFocusedCell({ row: rowIdx, col: colIdx })}
-                          onDblClick={() => {
-                            if (rowKey) beginInlineEdit(rowIdx, col, rowKey, val);
-                            else if (!props.canEditSession) props.onNotifyReadOnlyAttempt();
+                          style={{ width: `${colWidth}px` }}
+                          onClick={() => moveFocus(rowIdx, colIdx)}
+                          onMouseEnter={(e) => {
+                            if (!isEditingHere) scheduleCellHoverPreview(e, val, isVisuallyTruncated);
                           }}
+                          onMouseLeave={clearHoverPreview}
+                          onDblClick={() => beginEditAtCell(rowIdx, col, colIdx, rowKey, val, false)}
                           onContextMenu={(e) => {
                             e.preventDefault();
+                            clearHoverPreview();
                             setCellMenu({
                               x: e.clientX,
                               y: e.clientY,
                               rowIdx,
-                              colName: col.name,
+                              col,
                               value: val,
                               rowKey,
                               rowCells: row.cells,
@@ -524,22 +867,65 @@ export function DataGrid(props: DataGridProps) {
                                   props.onChangeDraft((e.target as HTMLInputElement).value, false)
                                 }
                                 onKeyDown={(e) => {
-                                  if (e.key === 'Enter') {
+                                  if (e.key === 'Enter' && e.shiftKey) {
                                     e.preventDefault();
-                                    props.onCommitEdit(parseDraftToCellInput(col, props.inlineEdit!));
+                                    const draftCarry = props.inlineEdit!.draftText;
+                                    props.onCancelEdit();
+                                    openInspectorForCell({
+                                      rowIndex: rowIdx,
+                                      rowKey,
+                                      col,
+                                      value: val,
+                                      startEditing: true,
+                                      initialDraftText: draftCarry,
+                                    });
+                                  } else if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    props.onCommitEdit(
+                                      parseCellDraftToInput(
+                                        col,
+                                        props.inlineEdit!.draftText,
+                                        props.inlineEdit!.expected,
+                                        props.inlineEdit!.isNull,
+                                      ),
+                                    );
                                   } else if (e.key === 'Escape') {
                                     e.preventDefault();
                                     props.onCancelEdit();
                                   } else if (e.key === 'Tab') {
                                     e.preventDefault();
-                                    props.onCommitEdit(parseDraftToCellInput(col, props.inlineEdit!));
-                                    setFocusedCell({
-                                      row: rowIdx,
-                                      col: Math.min(visibleColumns.length - 1, colIdx + 1),
-                                    });
+                                    props.onCommitEdit(
+                                      parseCellDraftToInput(
+                                        col,
+                                        props.inlineEdit!.draftText,
+                                        props.inlineEdit!.expected,
+                                        props.inlineEdit!.isNull,
+                                      ),
+                                    );
+                                    moveFocus(rowIdx, Math.min(visibleColumns.length - 1, colIdx + 1));
                                   }
                                 }}
                               />
+                              <button
+                                type="button"
+                                class="null-toggle-btn"
+                                title="인스펙터에서 멀티라인 편집 (Shift+Enter)"
+                                aria-label="인스펙터에서 편집"
+                                onClick={() => {
+                                  const draftCarry = props.inlineEdit!.draftText;
+                                  props.onCancelEdit();
+                                  openInspectorForCell({
+                                    rowIndex: rowIdx,
+                                    rowKey,
+                                    col,
+                                    value: val,
+                                    startEditing: true,
+                                    initialDraftText: draftCarry,
+                                  });
+                                }}
+                              >
+                                ⤢
+                              </button>
                               <button
                                 type="button"
                                 class={`null-toggle-btn ${props.inlineEdit.isNull ? 'is-active' : ''}`}
@@ -554,33 +940,62 @@ export function DataGrid(props: DataGridProps) {
                           ) : val === null ? (
                             <span class="cell-null">NULL</span>
                           ) : tag === 'blob' && typeof val === 'object' && val !== null && '$t' in val && val.$t === 'blob' ? (
-                            <button
-                              type="button"
-                              class="cell-pill-btn"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                props.onInspectCell(col.name, val);
-                              }}
-                            >
-                              BLOB · {formatByteSize(val.bytes)}
-                            </button>
+                            (() => {
+                              const sig = detectBlobSignature(val.previewHex);
+                              const pillLabel = sig.isPreviewableImage
+                                ? `BLOB (${sig.label}) · ${formatByteSize(val.bytes)}`
+                                : `BLOB · ${formatByteSize(val.bytes)}`;
+                              return (
+                                <button
+                                  type="button"
+                                  class="cell-pill-btn"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openInspectorForCell({ rowIndex: rowIdx, rowKey, col, value: val });
+                                  }}
+                                >
+                                  {pillLabel}
+                                </button>
+                              );
+                            })()
                           ) : tag === 'text-truncated' ? (
                             <button
                               type="button"
                               class="cell-truncated-btn"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                props.onInspectCell(col.name, val);
+                                openInspectorForCell({ rowIndex: rowIdx, rowKey, col, value: val });
                               }}
-                              title="클릭하여 전체 텍스트 보기"
+                              title="클릭하여 인스펙터에서 전체 텍스트 보기/편집"
                             >
                               {formatCellDisplay(val)}
                             </button>
                           ) : tag === 'nan' || tag === 'infinity' ? (
                             <span class="cell-special-num">{formatCellDisplay(val)}</span>
                           ) : (
-                            <span class="cell-text">{formatCellDisplay(val)}</span>
+                            <>
+                              <span class="cell-text">{displayStr}</span>
+                              {lineCount > 1 ? (
+                                <span class="cell-multiline-badge" title={`총 ${lineCount}줄`}>
+                                  ↵ {lineCount}줄
+                                </span>
+                              ) : null}
+                            </>
                           )}
+                          {!isEditingHere ? (
+                            <button
+                              type="button"
+                              class="cell-expand-btn"
+                              aria-label="인스펙터 열기"
+                              title="셀 상세 보기 / 편집 (Space)"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openInspectorForCell({ rowIndex: rowIdx, rowKey, col, value: val });
+                              }}
+                            >
+                              ⤢
+                            </button>
+                          ) : null}
                         </div>
                       );
                     })}
@@ -591,6 +1006,19 @@ export function DataGrid(props: DataGridProps) {
           </div>
         )}
       </div>
+
+      {hoverPreview ? (
+        <div
+          class="cell-hover-preview"
+          role="tooltip"
+          style={{
+            left: `${Math.min(Math.max(8, hoverPreview.x + 12), Math.max(8, window.innerWidth - 440))}px`,
+            top: `${Math.min(Math.max(8, hoverPreview.y + 14), Math.max(8, window.innerHeight - 240))}px`,
+          }}
+        >
+          {hoverPreview.text}
+        </div>
+      ) : null}
 
       {headerMenu ? (
         <div
@@ -629,6 +1057,38 @@ export function DataGrid(props: DataGridProps) {
           >
             컬럼 숨기기
           </button>
+          <div class="context-divider" />
+          <button
+            type="button"
+            class="context-item"
+            onClick={() => {
+              const col = visibleColumns.find((c) => c.name === headerMenu.col);
+              if (col) updateLayout(autoFitColumn(layout, col, rows));
+              setHeaderMenu(null);
+            }}
+          >
+            이 열 자동 맞춤
+          </button>
+          <button
+            type="button"
+            class="context-item"
+            onClick={() => {
+              updateLayout(autoFitAllColumns(layout, visibleColumns, rows));
+              setHeaderMenu(null);
+            }}
+          >
+            모든 열 자동 맞춤
+          </button>
+          <button
+            type="button"
+            class="context-item"
+            onClick={() => {
+              updateLayout(resetColumnWidths(layout, page.columns, rows));
+              setHeaderMenu(null);
+            }}
+          >
+            열 너비 초기화
+          </button>
         </div>
       ) : null}
 
@@ -642,11 +1102,17 @@ export function DataGrid(props: DataGridProps) {
             type="button"
             class="context-item"
             onClick={() => {
-              props.onInspectCell(cellMenu.colName, cellMenu.value);
+              openInspectorForCell({
+                rowIndex: cellMenu.rowIdx,
+                rowKey: cellMenu.rowKey,
+                col: cellMenu.col,
+                value: cellMenu.value,
+                startEditing: tableEditable && cellMenu.rowKey !== null,
+              });
               setCellMenu(null);
             }}
           >
-            전체 값 보기
+            {tableEditable && cellMenu.rowKey ? '상세 보기 / 편집' : '전체 값 보기'}
           </button>
           <button
             type="button"
@@ -673,7 +1139,7 @@ export function DataGrid(props: DataGridProps) {
             class="context-item"
             onClick={() => {
               const tableName = page.table.name.replace(/"/g, '""');
-              const colQuoted = cellMenu.colName.replace(/"/g, '""');
+              const colQuoted = cellMenu.col.name.replace(/"/g, '""');
               const lit = buildSqlLiteralForUpdate(cellMenu.value);
               const firstCol = page.columns[0];
               const whereVal = firstCol ? buildSqlLiteralForUpdate(cellMenu.rowCells[firstCol.name] ?? null) : 'NULL';
@@ -691,7 +1157,7 @@ export function DataGrid(props: DataGridProps) {
               type="button"
               class="context-item"
               onClick={() => {
-                props.onSetNullCell(cellMenu.rowKey!, cellMenu.colName, cellMenu.value);
+                props.onSetNullCell(cellMenu.rowKey!, cellMenu.col.name, cellMenu.value);
                 setCellMenu(null);
               }}
             >

@@ -14,8 +14,11 @@
   - 첫 쓰기 직전 `globalStorageUri` 내 **WAL 안전 Snapshot Backup** 생성(100MB 초과는 백업/건너뛰기/취소 선택)
   - **`WITHOUT ROWID` 복합 PK 테이블 편집 지원** (뷰·가상 테이블·고유 키 없는 테이블은 읽기 전용)
   - `NULL` 안전 낙관적 동시성(`IS ?`, 충돌 시 최신 행 자동 반환), 토크나이저 `SqlGuard`, 단일 테이블 편집 50건 Undo(트리거/`ON DELETE CASCADE`·SQL·DDL 제외), Output 채널 감사 로그
-- **대용량 그리드 & SQL 편집기**:
-  - 24px 고정 행 높이 가상 스크롤, `50 / 100 / 200 / 500`행 페이징, `offset > 50,000` 자동 keyset 전환
+- **유연한 대용량 그리드 & 통합 `CellInspector`**:
+  - 가변 열 너비 드래그·더블클릭 CJK Auto-fit·초기 스마트 폭·사이드바 스플리터 조절, `50 / 100 / 200 / 500`행 페이징, `offset > 50,000` 자동 keyset 전환
+  - 행 밀도 프리셋(`Compact 24px` / `Normal 36px` / `Wrap`), 개별·일괄 행 높이 조절, 말줄임(`…`)·호버 프리뷰·멀티라인 배지(`↵ N줄`)
+  - CodeMirror 6 기반 **통합 `CellInspector`**(우측/하단 도킹 전환, 라이브 추적 + 미저장 초안 보호, JSON `Pretty`/`Minify`/`Raw` 보기, 개행 보존 멀티라인 안전 편집)
+  - **대용량 `BLOB` 안전 뷰어**: 4KB 바이트 범위 청크 페이징(`Hex`/`UTF-8`), 매직 헤더 이미지(`<= 5 MB` 자동 / `> 5 MB` 수동) 미리보기, 온디맨드 다운로드
   - 10종 필터(`=`, `≠`, `>`, `≥`, `<`, `≤`, `contains`, `starts with`, `is null`, `is not null`) 다중 `AND` 조합
   - CodeMirror 6 SQL 편집기(스키마 자동완성, 실행 중 워커 취소, 히스토리 50개) 및 CSV/JSON 내보내기
 
@@ -23,13 +26,15 @@
 
 | 키 | 동작 |
 |---|---|
-| `Ctrl+Enter` / `Cmd+Enter` | SQL 쿼리 실행 |
+| `Ctrl+Enter` / `Cmd+Enter` | SQL 쿼리 실행 또는 `CellInspector` 셀 수정 커밋 |
+| `Space` / `Shift+Enter` | 선택 셀 `CellInspector` 열기/토글 (`Shift+Enter`는 즉시 편집 포커스) |
+| `Alt+I` / `Alt+B` | 셀 인스펙터 패널 토글 / 좌측 스키마 사이드바 접기·펼치기 |
 | `F5` (웹뷰 내) | 스키마 및 현재 테이블 새로고침 |
-| `Ctrl+Z` / `Cmd+Z` | 셀 인라인 편집 취소 또는 마지막 DB 변경 Undo |
+| `Ctrl+Z` / `Cmd+Z` | 입력창·인라인/CodeMirror 편집 포커스 우선 Undo, 그 외 마지막 DB 변경 Undo |
 | `Ctrl+Shift+C` / `Cmd+Shift+C` | 선택 셀 값 복사 |
 | `Ctrl+F` / `Cmd+F` | 현재 페이지 그리드 검색 |
 | `Alt+←` / `Alt+→` | 이전 / 다음 페이지 이동 |
-| `Esc` | 인라인 편집·상세 Drawer 닫기 |
+| `Esc` | 인라인 편집·호버 프리뷰·`CellInspector` 닫기 |
 
 ## 주요 설정
 
@@ -56,6 +61,8 @@ npm test              # Vitest 5대 공개 Seam 통합·단위 테스트
 npm run test:coverage # 커버리지 측정
 npm run bench         # 성능 벤치마크 실행
 npm run package       # VSIX 패키징
+npm run build:all     # 캐시/산출물 정리 후 전체 빌드·테스트·벤치·VSIX 검증
+npm run build:release # 프로덕션(minify) 클린 빌드·검증
 ```
 
 ## 라이선스

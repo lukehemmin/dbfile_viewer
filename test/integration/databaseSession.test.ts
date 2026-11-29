@@ -575,4 +575,154 @@ describe('DatabaseSession & SessionEditor seam', () => {
       await session.close();
     });
   });
+
+  it('estimates exact small counts for FTS5 shadow tables and sparse rowid tables instead of MAX(rowid)', async () => {
+    await withTempDir(async (dir) => {
+      const dbPath = path.join(dir, 'fts_sparse.db');
+      const db = new DatabaseSync(dbPath);
+      db.exec(`
+        CREATE VIRTUAL TABLE search_index USING fts5(title, body);
+        INSERT INTO search_index (title, body) VALUES
+          ('alpha', 'first note'),
+          ('beta', 'second note'),
+          ('gamma', 'third note'),
+          ('delta', 'fourth note'),
+          ('epsilon', 'fifth note');
+        CREATE TABLE sparse_ids (id INTEGER PRIMARY KEY, val TEXT);
+        INSERT INTO sparse_ids VALUES
+          (900000000001, 'a'),
+          (900000000002, 'b'),
+          (900000000003, 'c');
+      `);
+      db.close();
+
+      const { ports } = createTestPorts(dir);
+      const opened = await openDatabaseSession(fileSourceFromPath(dbPath), {
+        driverFactories: [createNodeSqliteDriverFactory(WORKER_PATH)],
+        ports,
+      });
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) return;
+      const session = opened.data;
+
+      const cat = await session.listCatalog();
+      expect(cat.ok).toBe(true);
+      if (!cat.ok) return;
+
+      const root = cat.data[0];
+      expect(root && root.kind === 'schema').toBe(true);
+      if (!root || root.kind !== 'schema') return;
+
+      const ftsData = root.children.find((n) => n.kind === 'table' && n.ref.name === 'search_index_data');
+      expect(ftsData && ftsData.kind === 'table').toBe(true);
+      if (ftsData && ftsData.kind === 'table') {
+        expect(ftsData.estimatedRows).not.toBeNull();
+        expect(ftsData.estimatedRows!).toBeLessThanOrEqual(100);
+      }
+
+      const sparse = root.children.find((n) => n.kind === 'table' && n.ref.name === 'sparse_ids');
+      expect(sparse && sparse.kind === 'table').toBe(true);
+      if (sparse && sparse.kind === 'table') {
+        expect(sparse.estimatedRows).toBe(3);
+      }
+
+      const sparseCount = await session.getRowCount({ schema: 'main', name: 'sparse_ids' });
+      expect(sparseCount.ok && sparseCount.data.value === 3).toBe(true);
+
+      const ftsCount = await session.getRowCount({ schema: 'main', name: 'search_index_data' });
+      expect(ftsCount.ok && ftsCount.data.value <= 100).toBe(true);
+
+      await session.close();
+    });
+  });
+
+  it('slices table-backed BLOB rows by byte offset and length while reporting exact totalBytes', async () => {
+    await withTempDir(async (dir) => {
+      const dbPath = path.join(dir, 'large_blob.db');
+      const raw = new Uint8Array(65_536);
+      for (let i = 0; i < raw.length; i++) raw[i] = i % 251;
+
+      const db = new DatabaseSync(dbPath);
+      db.exec('CREATE TABLE blobs (id INTEGER PRIMARY KEY, payload BLOB NOT NULL);');
+      db.prepare('INSERT INTO blobs (id, payload) VALUES (?, ?)').run(1n, raw);
+      db.close();
+
+      const { ports } = createTestPorts(dir);
+      const opened = await openDatabaseSession(fileSourceFromPath(dbPath), {
+        driverFactories: [createNodeSqliteDriverFactory(WORKER_PATH)],
+        ports,
+      });
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) return;
+      const session = opened.data;
+
+      const page = await session.getPage({ schema: 'main', name: 'blobs' });
+      expect(page.ok).toBe(true);
+      if (!page.ok) return;
+      const cell = page.data.rows[0]?.cells.payload;
+      expect(cell && typeof cell === 'object' && '$t' in cell && cell.$t === 'blob').toBe(true);
+      if (!cell || typeof cell !== 'object' || !('$t' in cell) || cell.$t !== 'blob') return;
+
+      const sliceRes = await session.getBlob(cell.ref, { offset: 4096, length: 16 });
+      expect(sliceRes.ok).toBe(true);
+      if (sliceRes.ok) {
+        expect(sliceRes.data.offset).toBe(4096);
+        expect(sliceRes.data.totalBytes).toBe(65_536);
+        const got = Buffer.from(sliceRes.data.bytesBase64, 'base64');
+        expect(got.length).toBe(16);
+        for (let i = 0; i < 16; i++) {
+          expect(got[i]).toBe((4096 + i) % 251);
+        }
+      }
+
+      const firstChunk = await session.getBlob(cell.ref, { offset: 0, length: 4096 });
+      expect(firstChunk.ok).toBe(true);
+      if (firstChunk.ok) {
+        expect(firstChunk.data.totalBytes).toBe(65_536);
+        expect(Buffer.from(firstChunk.data.bytesBase64, 'base64').length).toBe(4096);
+      }
+
+      const tailChunk = await session.getBlob(cell.ref, { offset: 16 });
+      expect(tailChunk.ok).toBe(true);
+      if (tailChunk.ok) {
+        const decoded = Buffer.from(tailChunk.data.bytesBase64, 'base64');
+        expect(tailChunk.data.offset).toBe(16);
+        expect(tailChunk.data.totalBytes).toBe(65_536);
+        expect(decoded.length).toBe(65_536 - 16);
+        expect(decoded[0]).toBe(16 % 251);
+      }
+
+      const badOffset = await session.getBlob(cell.ref, { offset: 1.5 });
+      expect(badOffset).toMatchObject({ ok: false, error: { code: 'INVALID_REQUEST' } });
+
+      await session.close();
+    });
+  });
+
+  it('never reports a negative row count estimate when a table uses negative INTEGER PRIMARY KEYs', async () => {
+    await withTempDir(async (dir) => {
+      const dbPath = path.join(dir, 'neg_pk.db');
+      const db = new DatabaseSync(dbPath);
+      db.exec('CREATE TABLE neg_pk (id INTEGER PRIMARY KEY, label TEXT)');
+      db.exec("INSERT INTO neg_pk (id, label) VALUES (-500, 'a'), (-10, 'b')");
+      db.close();
+
+      const { ports } = createTestPorts(dir);
+      const opened = await openDatabaseSession(fileSourceFromPath(dbPath), {
+        driverFactories: [createNodeSqliteDriverFactory(WORKER_PATH)],
+        ports,
+      });
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) return;
+      const session = opened.data;
+
+      const countRes = await session.getRowCount({ schema: 'main', name: 'neg_pk' });
+      expect(countRes.ok).toBe(true);
+      if (countRes.ok) {
+        expect(countRes.data.value).toBeGreaterThanOrEqual(0);
+      }
+
+      await session.close();
+    });
+  });
 });
