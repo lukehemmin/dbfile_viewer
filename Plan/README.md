@@ -48,3 +48,4 @@ VS Code에서 `.db` 파일을 클릭하면 별도 프로그램 설치·실행 �
 - [x] v1 (M0–M5) 코어 도메인·3계층 SQLite 드라이버·Host·Webview 구현, TDD 5계층 테스트·벤치마크·원클릭 클린 빌드(`scripts/build-all.sh`)·VSIX 패키징 완료
 - [x] M6 (v1.1) 그리드 UX · 통합 `CellInspector` · 4KB BLOB 청크/이미지 미리보기 · FTS5 행 수 추정 보정 구현·문서 동기화 및 커밋(`68a0a72`) 완료
 - [ ] **(승인 대기)** [12-lazy-cell-handle-reliability.md](./12-lazy-cell-handle-reliability.md) & [ADR-0007](../docs/adr/0007-read-addressable-lazy-cell-handles.md) v1.2 `Cell Reference` 3계층 해소 구현 및 TDD 수직 슬라이스 검증
+- [ ] **(승인 대기)** Windows CI 테스트 안정화(`pathToFileURL`/`fileURLToPath`·`EBUSY` 재시도) 및 Dependabot `minimatch` 충돌 대응 ([07-testing.md](./07-testing.md), [10-dev-setup.md](./10-dev-setup.md))

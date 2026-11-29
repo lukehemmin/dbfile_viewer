@@ -193,3 +193,13 @@ unzip -l dbfile-viewer-0.0.1.vsix | grep -E "out/(node|web|webview|wasm)"
 - 사용자 노출 문자열은 `l10n` 번들로 분리한다.
 - 개발 워크플로는 [07-testing.md](./07-testing.md)의 5대 공개 Seam 수직 슬라이스(`Red → Green → Review`)로 진행한다.
 - 커밋 메시지 규칙: `feat:`, `fix:`, `docs:`, `test:`, `perf:`, `chore:`.
+
+## 8. CI·릴리즈 및 의존성 운영 가이드
+
+GitHub Actions 운영 중 확인된 3가지 실패/대기 유형별 원인과 표준 대응 절차는 다음과 같다.
+
+| 유형 | 최근 실행 / 상태 | 근본 원인 | 대응 및 운영 지침 |
+|---|---|---|---|
+| **Windows `CI` 테스트 실패** | `#46250490919`, `#46241438222`, `#46235596737` (`windows-latest` `36 passed / 4 failed`) | `` `file://${...}` `` + `new URL().pathname`의 Windows 드라이브 경로 오파싱 및 워커 종료 직후 `EBUSY` 파일 잠금(`edge.db`·`wal.db`) | [07-testing.md](./07-testing.md#windows-ci-크로스플랫폼-테스트-규율-실패-진단-반영) 규율에 따라 `pathToFileURL`/`fileURLToPath`, 세션 `try/finally`, `rmSync` 재시도 적용 *(승인 대기)* |
+| **Release PR `CI` 대기 (`action_required`)** | `#46250513501` (`chore(main): release 0.1.0`, `jobs: []`, `0s`) | [release.yml](../.github/workflows/release.yml)(`#46250490840`)는 정상 성공했으나 `release-please`가 생성한 PR에 대해 저장소 PR 실행 승인 정책으로 잡 시작 전 대기 | GitHub Actions 해당 실행에서 `Approve and run` 수동 승인, 또는 저장소 `Settings → Actions → General`의 PR 실행 승인 정책/`release-please` PAT 검토 |
+| **Dependabot `minimatch` 업데이트 실패** | `#46250502007`, `#46235601147` (`Dependabot Updates`) | `GHSA-g3hv-75wg-m249` (`moderate`, `CWE-405`, `>=7.0.0 <11.0.1`) 패치 경로 계산 중 `devDependencies`의 `@vscode/vsce@4.1.1`이 `minimatch@^10.2.6`을 고정 요구해 `vsce@3.9.1` 다운그레이드 충돌 발생 | `@vscode/vsce`는 VSIX 패키징 전용 개발 의존성이므로 **배포 VSIX 런타임에는 미포함**. ① `package.json` `overrides`로 `minimatch >=11.0.1` 지정 후 `npm run package` & VSIX 검증(10→11 메이저 호환성 확인 필요), 또는 ② `@vscode/vsce` 업스트림 대응 버전 대기 |

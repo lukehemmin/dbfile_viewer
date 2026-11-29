@@ -20,6 +20,7 @@
 | R-14 | FTS5 섀도 테이블(`*_data`)·희소 `rowid`에서 `MAX(rowid)` 행 수 추정 폭증 | 중 | 중 | `LIMIT 10001` 바운디드 프로브 우선 실행 + `sqlite_stat1`/섀도/음수 폴백 차단으로 `estimateSqliteTableRows` 통합 |
 | R-15 | 수 MB `BLOB` 전체 로드 및 수십 MB Hex DOM 렌더링으로 Webview 프리징 | 높 | **상** | SQLite `SUBSTR`/`LENGTH` 4KB 바이트 범위 청크 조회 + 온디맨드 다운로드 + `<= 5 MB` 이미지 자동 미리보기([11](./11-grid-ux-and-cell-editor.md)) |
 | R-16 | 읽기 전용(`VIEW`/가상 테이블/`rowid` 가려짐)·`BLOB PK` `WITHOUT ROWID`·`>4MB` SQL 쿼리 `Cell Reference` 즉시 만료(`HANDLE_EXPIRED`) | 높 | **상** | *(승인 대기)* 읽기 전용 `rowAddressColumn` 분리 + 키 컬럼 스필 한정 + 3계층 `LazyCellResolver`(CTE 재조회 & 지문 검증)([12](./12-lazy-cell-handle-reliability.md), [ADR-0007](../docs/adr/0007-read-addressable-lazy-cell-handles.md)) |
+| R-17 | Windows CI·런타임에서 `file://` 드라이브 경로(`new URL().pathname`) 오파싱 및 워커 종료 직후 `EBUSY` 파일 잠금 | 높 | 중 | *(승인 대기)* `pathToFileURL`/`fileURLToPath` 일괄 전환([nodeWorkerDriverBase.ts](../src/drivers/sqlite/nodeWorkerDriverBase.ts#L53-L55) + 테스트 픽스처), 세션 `try/finally` 정리 및 `withTempDir` `rmSync` 재시도([07](./07-testing.md), [10](./10-dev-setup.md)) |
 
 ## 2. ADR 인덱스
 

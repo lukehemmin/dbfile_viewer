@@ -83,6 +83,17 @@ steps:
 
 - 커버리지 목표: `src/core/**`, `src/drivers/**`, `src/host/**` 공개 seam 기준 80% 이상.
 
+### Windows CI 크로스플랫폼 테스트 규율 (실패 진단 반영)
+
+GitHub Actions `CI` 워크플로([ci.yml](../.github/workflows/ci.yml), 실행 [`#46250490919`](https://github.com/lukehemmin/dbfile_viewer/actions/runs/46250490919))에서 `ubuntu-latest`·`macos-latest`는 40개 테스트 전량 통과했으나 `windows-latest`에서만 [driverContract.test.ts](../test/integration/driverContract.test.ts) 4건이 실패(`36 passed / 4 failed`)했다. 크로스플랫폼 재발을 막기 위해 아래 규율을 적용한다.
+
+- **URI ↔ 파일 경로 변환 규율**: Windows에서는 `` `file://${filePath}` `` 문자열 조합과 `new URL(uri).pathname` 파싱이 드라이브 문자(`C:`)를 호스트로 해석하거나 `/C:/...` 선행 슬래시를 남겨 `ENOENT`·쓰기 실패(`driverContract.test.ts:106,108`)를 유발한다. Node 런타임과 테스트 픽스처 전반에서 반드시 `node:url`의 `pathToFileURL` · `fileURLToPath`를 사용한다.
+  - 수정 대상 *(승인 대기)*: [nodeWorkerDriverBase.ts:53-55](../src/drivers/sqlite/nodeWorkerDriverBase.ts#L53-L55)(프로덕션 Windows `file://` 폴백 경로), [test/fixtures/build.ts](../test/fixtures/build.ts#L279-L309), [test/integration/driverContract.test.ts](../test/integration/driverContract.test.ts#L106-L114), [test/integration/protocolRouter.test.ts](../test/integration/protocolRouter.test.ts#L58)
+- **Windows 파일 잠금(`EBUSY`) 방지 규율**: Windows 커널은 열린/종료 직전 SQLite 파일의 `unlink`를 거부한다.
+  - 모든 세션 생성 테스트는 `try / finally`로 `await session.close()`를 보장해 앞선 단언 실패 시에도 워커 핸들이 남지 않게 한다(`edge.db` `EBUSY` 방지).
+  - [test/fixtures/build.ts:24](../test/fixtures/build.ts#L24) `withTempDir`의 `fs.rmSync`에 `maxRetries: 10, retryDelay: 100` 옵션을 적용해 `worker.terminate()` 취소 테스트 직후 `wal.db` 해제 지연으로 인한 `EBUSY`를 방지한다.
+- **검증 Seam**: 기존 **Seam 1**(`driverContract.test.ts`), **Seam 2**(`databaseSession.test.ts` — `resolveSqliteFilePath` Windows `file:///C:/...` 회귀 포함), **Seam 4**(`protocolRouter.test.ts`) 및 GitHub Actions `windows-latest` 매트릭스 전량 통과로 검증한다.
+
 ## 5. 수동 QA 체크리스트 (릴리스 전)
 
 - [ ] Windows / macOS / Linux 데스크톱 및 `vscode.dev` 사이드로드에서 `.db` 열기·조회·편집 동작
